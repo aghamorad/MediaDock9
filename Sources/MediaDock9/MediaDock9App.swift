@@ -5,6 +5,7 @@ import SwiftUI
 @main
 struct MediaDock9App: App {
     @StateObject private var model = AppModel()
+    @StateObject private var updates = UpdateChecker()
 
     init() {
         if CommandLine.arguments.contains("--self-test") {
@@ -25,8 +26,12 @@ struct MediaDock9App: App {
         WindowGroup("MediaDock 9") {
             RootView()
                 .environmentObject(model)
+                .environmentObject(updates)
                 .frame(minWidth: 980, minHeight: 760)
                 .preferredColorScheme(.light)
+                // Asked once the window is up. Nothing waits on the answer and
+                // nothing is shown if it does not come.
+                .task { updates.check() }
         }
         .windowStyle(.hiddenTitleBar)
         .windowResizability(.contentMinSize)

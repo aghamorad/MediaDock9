@@ -59,8 +59,7 @@ private struct Sidebar: View {
                 Text("MEDIADOCK 9")
                     .font(.retro(13, weight: .black))
                     .tracking(0.8)
-                Text("MEDIA UTILITY · 0.1")
-                    .font(.system(size: 9, weight: .medium, design: .monospaced))
+                UpdateStamp()
             }
             .padding(.top, 18)
             .padding(.bottom, 20)
