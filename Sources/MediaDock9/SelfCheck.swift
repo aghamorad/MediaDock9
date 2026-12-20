@@ -13,6 +13,67 @@ enum SelfCheck {
         check(MediaSource.detect(from: "https://evilyoutube.com/watch?v=abc") == nil, "Lookalike host rejection", into: &failures)
         check(CommandSpec.shellQuote("two words") == "'two words'", "Shell whitespace quoting", into: &failures)
         check(CommandSpec.shellQuote("it's") == "'it'\\''s'", "Shell apostrophe quoting", into: &failures)
+        check(CommandSpec.shellQuote("chrome:Profile 4") == "'chrome:Profile 4'", "Shell quoting for Chrome profile with space", into: &failures)
+
+        // pipx --short parsing (must detect spotdl & gamdl and ignore warning lines)
+        let pipxShortSample = """
+        gamdl 5.0
+           package mlx-speech has no internal pipx metadata.
+        spotdl 4.6.0
+        """
+        let pipxManaged = BrowserCookieProbe.parsePipxManagedPackages(pipxShortSample)
+        check(pipxManaged.contains("gamdl") && pipxManaged.contains("spotdl"), "pipx --short package detection", into: &failures)
+        check(!pipxManaged.contains("mlx-speech"), "pipx warning-line exclusion", into: &failures)
+
+        // Chromium Local State profile parsing
+        let localStateSample = """
+        { "profile": { "info_cache": { "Default": { "name": "Personal" }, "Profile 4": { "name": "Work" } } } }
+        """
+        let parsedProfiles = BrowserCookieProbe.parseChromiumProfiles(
+            localStateData: Data(localStateSample.utf8),
+            availableCookieDirectories: ["Profile 4", "Default"]
+        )
+        check(parsedProfiles.map(\.directoryName) == ["Default", "Profile 4"], "Chrome Default profile sorted first", into: &failures)
+        check(parsedProfiles.first?.pickerLabel == "Personal (Default)", "Chrome profile display label", into: &failures)
+        check(BrowserChoice.chrome.ytDlpCookieArgument(profileDirectory: "Profile 4") == "chrome:Profile 4", "Chrome profile yt-dlp flag", into: &failures)
+        check(BrowserChoice.safari.ytDlpCookieArgument(profileDirectory: "Profile 4") == "safari", "Safari ignores Chromium profile", into: &failures)
+
+        // Error classifier separation
+        let permDiag = MediaDockErrorClassifier.diagnose(
+            runLines: ["ERROR: could not find chrome cookies database in \"/Users/example/Library/Application Support/Google/Chrome\""],
+            exitCode: 1,
+            source: .youtube,
+            useCookies: true,
+            browser: .chrome,
+            selectedProfile: "Default",
+            browserAccess: .permissionDenied(browser: .chrome, path: "/Users/example/Library/Application Support/Google/Chrome"),
+            missingDependencies: []
+        )
+        check(permDiag.category == .browserPermissionDenied && permDiag.actions.contains(.openFullDiskAccess), "Chrome EPERM classification", into: &failures)
+
+        let botDiag = MediaDockErrorClassifier.diagnose(
+            runLines: ["ERROR: [youtube] Lbg4mm7__lA: Sign in to confirm you’re not a bot."],
+            exitCode: 1,
+            source: .youtube,
+            useCookies: false,
+            browser: .chrome,
+            selectedProfile: "Default",
+            browserAccess: nil,
+            missingDependencies: []
+        )
+        check(botDiag.category == .youtubeSignInRequired && botDiag.actions.contains(.enableBrowserCookies), "YouTube sign-in classification", into: &failures)
+
+        let netDiag = MediaDockErrorClassifier.diagnose(
+            runLines: ["ERROR: Unable to download webpage: ReadTimeout"],
+            exitCode: 1,
+            source: .youtube,
+            useCookies: false,
+            browser: .chrome,
+            selectedProfile: nil,
+            browserAccess: nil,
+            missingDependencies: []
+        )
+        check(netDiag.category == .networkFailure && netDiag.actions.contains(.retryDownload), "Network failure classification", into: &failures)
 
         let tempTestRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("MediaDock9-self-check-\(UUID().uuidString)", isDirectory: true)
@@ -80,12 +141,13 @@ enum SelfCheck {
             model.audioFormat = .flac
             model.playlistMode = false
             model.useYouTubeCookies = true
-            model.browserChoice = .safari
+            model.browserChoice = .chrome
+            model.browserProfileDirectory = "Profile 4"
             let command = try model.makeDownloadCommand(requireInstalledTool: false)
-            check(command.executable == "yt-dlp", "YouTube executable", into: &failures)
+            check(command.executable.hasSuffix("yt-dlp"), "YouTube executable", into: &failures)
             check(command.arguments.contains("--audio-format") && command.arguments.contains("flac"), "YouTube audio flags", into: &failures)
             check(command.arguments.contains("--no-playlist"), "YouTube single-item mode", into: &failures)
-            check(command.arguments.contains("--cookies-from-browser"), "YouTube browser cookies", into: &failures)
+            check(command.arguments.contains("--cookies-from-browser") && command.arguments.contains("chrome:Profile 4"), "YouTube Chrome profile cookie flag", into: &failures)
         } catch {
             failures.append("YouTube command builder threw: \(error.localizedDescription)")
         }
@@ -95,7 +157,7 @@ enum SelfCheck {
             model.sourceChoice = .spotify
             model.urlText = "https://open.spotify.com/track/example"
             let command = try model.makeDownloadCommand(requireInstalledTool: false)
-            check(command.executable == "spotdl", "SpotDL executable", into: &failures)
+            check(command.executable.hasSuffix("spotdl"), "SpotDL executable", into: &failures)
             check(command.arguments.first == "download", "SpotDL operation", into: &failures)
             check(command.arguments.contains("--overwrite") && command.arguments.contains("skip"), "SpotDL overwrite protection", into: &failures)
         } catch {
@@ -108,7 +170,7 @@ enum SelfCheck {
             model.urlText = "https://music.apple.com/us/album/example/123"
             model.appleCookiesPath = "/private/example/cookies.txt"
             let command = try model.makeDownloadCommand(requireInstalledTool: false)
-            check(command.executable == "gamdl", "Gamdl executable", into: &failures)
+            check(command.executable.hasSuffix("gamdl"), "Gamdl executable", into: &failures)
             check(command.arguments.filter { $0 == "--temp-path" }.count == 1, "Gamdl has one explicit temp-path option", into: &failures)
             if let tempPathIndex = command.arguments.firstIndex(of: "--temp-path"), command.arguments.indices.contains(tempPathIndex + 1) {
                 let tempPath = command.arguments[tempPathIndex + 1]

@@ -1,17 +1,61 @@
+import Darwin
 import Foundation
+
+enum MacHardwareProfile {
+    static let isAppleSilicon: Bool = {
+        var info = utsname()
+        guard uname(&info) == 0 else { return false }
+        let machine = withUnsafeBytes(of: &info.machine) { raw -> String in
+            let bytes = raw.prefix { $0 != 0 }
+            return String(decoding: bytes, as: UTF8.self)
+        }
+        return machine == "arm64"
+    }()
+
+    static var isIntel: Bool { !isAppleSilicon }
+    static var kind: String { isAppleSilicon ? "Apple silicon" : "Intel" }
+    static var displayLabel: String { isAppleSilicon ? "Apple Silicon (arm64)" : "Intel Mac (x86_64)" }
+    static var preferredHomebrewPrefix: String { isAppleSilicon ? "/opt/homebrew" : "/usr/local" }
+
+    static var orderedHomebrewBinPaths: [String] {
+        isAppleSilicon
+            ? ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin", "/usr/local/sbin"]
+            : ["/usr/local/bin", "/usr/local/sbin", "/opt/homebrew/bin", "/opt/homebrew/sbin"]
+    }
+
+    static func isExecutableCompatibleWithCurrentArch(_ path: String) -> Bool {
+        guard let handle = FileHandle(forReadingAtPath: path) else { return true }
+        defer { try? handle.close() }
+        let header = handle.readData(ofLength: 8)
+        guard header.count >= 8 else { return true }
+        if header[0] == 0x23 && header[1] == 0x21 { return true }
+        let magic = header.withUnsafeBytes { $0.load(as: UInt32.self) }
+        if magic == 0xBEBAFECA || magic == 0xCAFEBABE || magic == 0xBFBAFECA || magic == 0xCAFEBABF { return true }
+        if magic == 0xFEEDFACF {
+            let cpuType = header.withUnsafeBytes { $0.load(fromByteOffset: 4, as: UInt32.self) }
+            if isIntel && cpuType == 0x0100000C { return false }
+        }
+        return true
+    }
+
+    static var mediaDockQuickSetupCommand: String {
+        let prefix = preferredHomebrewPrefix
+        return #"if ! [ -x \#(prefix)/bin/brew ]; then /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"; fi && eval "$(\#(prefix)/bin/brew shellenv)" && brew install yt-dlp deno pipx ffmpeg && pipx ensurepath && (command -v spotdl >/dev/null 2>&1 || pipx install spotdl) && (command -v gamdl >/dev/null 2>&1 || pipx install gamdl)"#
+    }
+}
 
 enum RuntimeEnvironment {
     static var searchPaths: [String] {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let standard = [
-            "/opt/homebrew/bin",
-            "/opt/homebrew/sbin",
-            "/usr/local/bin",
-            "/usr/local/sbin",
+        let standard = MacHardwareProfile.orderedHomebrewBinPaths + [
             "\(home)/.local/bin",
+            "\(home)/.deno/bin",
+            "\(home)/Library/Python/3.15/bin",
+            "\(home)/Library/Python/3.14/bin",
             "\(home)/Library/Python/3.13/bin",
             "\(home)/Library/Python/3.12/bin",
             "\(home)/Library/Python/3.11/bin",
+            "\(home)/Library/Python/3.10/bin",
             "/usr/bin",
             "/bin",
             "/usr/sbin",
@@ -32,7 +76,10 @@ enum RuntimeEnvironment {
     static func locate(_ executable: String) -> String? {
         for directory in searchPaths {
             let path = (directory as NSString).appendingPathComponent(executable)
-            if FileManager.default.isExecutableFile(atPath: path) { return path }
+            if FileManager.default.isExecutableFile(atPath: path),
+               MacHardwareProfile.isExecutableCompatibleWithCurrentArch(path) {
+                return path
+            }
         }
         return nil
     }
@@ -74,46 +121,74 @@ enum DependencyScanner {
         await Task.detached(priority: .utility) {
             let brewPath = RuntimeEnvironment.locate("brew")
             let pipxPath = RuntimeEnvironment.locate("pipx")
-            let pipxListing = pipxPath.map { runShortCommand($0, ["list", "--short"]).output.lowercased() } ?? ""
 
-            return DependencyID.allCases.map { dependency in
-                let path = RuntimeEnvironment.locate(dependency.commandName)
-                let version: String?
-                if let path {
-                    do {
-                        var versionArguments = dependency.versionArguments
-                        if dependency == .gamdl {
-                            versionArguments = try GamdlTempDirectory.arguments(preparingDirectory: true) + versionArguments
+            async let brewFormulaSet: Set<String> = {
+                guard let brewPath else { return [] }
+                let result = runShortCommand(brewPath, ["list", "--formula", "-1"])
+                guard result.status == 0 else { return [] }
+                return Set(
+                    result.output
+                        .components(separatedBy: .newlines)
+                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                        .filter { !$0.isEmpty }
+                )
+            }()
+
+            async let pipxPackages: Set<String> = {
+                guard let pipxPath else { return [] }
+                let result = runShortCommand(pipxPath, ["list", "--short"])
+                return BrowserCookieProbe.parsePipxManagedPackages(result.output)
+            }()
+
+            let installedBrewFormulas = await brewFormulaSet
+            let installedPipxPackages = await pipxPackages
+
+            return await withTaskGroup(of: (Int, DependencyStatus).self) { group in
+                for (index, dependency) in DependencyID.allCases.enumerated() {
+                    group.addTask {
+                        let path = RuntimeEnvironment.locate(dependency.commandName)
+                        let version: String?
+                        if let path {
+                            do {
+                                var versionArguments = dependency.versionArguments
+                                if dependency == .gamdl {
+                                    versionArguments = try GamdlTempDirectory.arguments(preparingDirectory: true) + versionArguments
+                                }
+                                let result = runShortCommand(path, versionArguments)
+                                version = result.output
+                                    .split(whereSeparator: \.isNewline)
+                                    .first
+                                    .map(String.init)?
+                                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                            } catch {
+                                version = error.localizedDescription
+                            }
+                        } else {
+                            version = nil
                         }
-                        let result = runShortCommand(path, versionArguments)
-                        version = result.output
-                            .split(whereSeparator: \.isNewline)
-                            .first
-                            .map(String.init)?
-                            .trimmingCharacters(in: .whitespacesAndNewlines)
-                    } catch {
-                        version = error.localizedDescription
+
+                        let manager: InstallManager
+                        if dependency == .homebrew, path != nil {
+                            manager = .homebrew
+                        } else if let formula = dependency.brewFormula, path != nil {
+                            manager = installedBrewFormulas.contains(formula.lowercased()) ? .homebrew : .external
+                        } else if let package = dependency.pipxPackage, path != nil {
+                            manager = installedPipxPackages.contains(package.lowercased()) ? .pipx : .external
+                        } else if path != nil {
+                            manager = .external
+                        } else {
+                            manager = .unknown
+                        }
+
+                        return (index, DependencyStatus(id: dependency, path: path, version: version, manager: manager))
                     }
-                } else {
-                    version = nil
                 }
 
-                let manager: InstallManager
-                if dependency == .homebrew, path != nil {
-                    manager = .homebrew
-                } else if let formula = dependency.brewFormula, let brewPath, path != nil {
-                    let result = runShortCommand(brewPath, ["list", "--versions", formula])
-                    manager = (result.status == 0 && !result.output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) ? .homebrew : .external
-                } else if let package = dependency.pipxPackage, path != nil {
-                    let packagePattern = "(?m)^package\\s+\(package)\\b"
-                    manager = pipxListing.range(of: packagePattern, options: .regularExpression) != nil ? .pipx : .external
-                } else if path != nil {
-                    manager = .external
-                } else {
-                    manager = .unknown
+                var indexed: [(Int, DependencyStatus)] = []
+                for await pair in group {
+                    indexed.append(pair)
                 }
-
-                return DependencyStatus(id: dependency, path: path, version: version, manager: manager)
+                return indexed.sorted(by: { $0.0 < $1.0 }).map(\.1)
             }
         }.value
     }
@@ -126,7 +201,9 @@ final class CommandRunner: ObservableObject {
     @Published private(set) var currentItem = "Idle"
     @Published private(set) var activeCommand = "No command is running."
     @Published private(set) var entries: [LogEntry] = []
+    @Published private(set) var lastRunLines: [String] = []
     @Published private(set) var lastExitCode: Int32?
+    @Published private(set) var lastWasCancelled = false
 
     var onBatchFinished: ((Bool) -> Void)?
 
@@ -139,7 +216,9 @@ final class CommandRunner: ObservableObject {
         guard !isRunning, !commands.isEmpty else { return }
         queue = commands
         cancelled = false
+        lastWasCancelled = false
         lastExitCode = nil
+        lastRunLines.removeAll()
         progress = nil
         isRunning = true
         append("Starting \(commands.count == 1 ? "command" : "a \(commands.count)-command batch").", kind: .info)
@@ -149,6 +228,7 @@ final class CommandRunner: ObservableObject {
     func stop() {
         guard isRunning, let process else { return }
         cancelled = true
+        lastWasCancelled = true
         append("Stop requested. Sending an interrupt so the tool can clean up its partial work.", kind: .error)
         process.interrupt()
     }
@@ -156,10 +236,12 @@ final class CommandRunner: ObservableObject {
     func clear() {
         guard !isRunning else { return }
         entries.removeAll()
+        lastRunLines.removeAll()
         progress = nil
         currentItem = "Idle"
         activeCommand = "No command is running."
         lastExitCode = nil
+        lastWasCancelled = false
     }
 
     var plainTextLog: String {
@@ -272,7 +354,9 @@ final class CommandRunner: ObservableObject {
 
     private func append(_ text: String, kind: LogKind) {
         entries.append(LogEntry(date: Date(), text: text, kind: kind))
+        lastRunLines.append(text)
         if entries.count > 5_000 { entries.removeFirst(entries.count - 5_000) }
+        if lastRunLines.count > 2_000 { lastRunLines.removeFirst(lastRunLines.count - 2_000) }
     }
 
     private func stripANSI(_ value: String) -> String {

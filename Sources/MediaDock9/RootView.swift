@@ -21,6 +21,10 @@ struct RootView: View {
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                if let diagnosis = model.lastDiagnosis {
+                    Rectangle().fill(RetroPalette.darkEdge).frame(height: 1)
+                    RecoveryBanner(diagnosis: diagnosis)
+                }
                 Rectangle().fill(RetroPalette.darkEdge).frame(height: 1)
                 ActivityConsole()
                     .frame(height: 224)
@@ -41,6 +45,67 @@ struct RootView: View {
             Text(model.alertMessage ?? "")
         }
         .task { model.refreshDependencies() }
+    }
+}
+
+private struct RecoveryBanner: View {
+    let diagnosis: MediaDockErrorDiagnosis
+    @EnvironmentObject private var model: AppModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 8) {
+                StatusLight(color: accentColor)
+                Text(diagnosis.category.badge)
+                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                    .foregroundStyle(accentColor)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .overlay(Rectangle().stroke(accentColor.opacity(0.65), lineWidth: 1))
+                Text(diagnosis.headline)
+                    .font(.retro(12, weight: .bold))
+                    .lineLimit(2)
+                Spacer()
+                Button("Dismiss") { model.lastDiagnosis = nil }
+                    .buttonStyle(RetroButtonStyle())
+            }
+
+            Text(diagnosis.explanation)
+                .font(.retro(11))
+                .foregroundStyle(RetroPalette.ink.opacity(0.86))
+                .fixedSize(horizontal: false, vertical: true)
+
+            Text("Next step: \(diagnosis.nextStep)")
+                .font(.retro(10.5, weight: .medium))
+                .foregroundStyle(RetroPalette.ink.opacity(0.74))
+                .fixedSize(horizontal: false, vertical: true)
+
+            if !diagnosis.actions.isEmpty {
+                HStack(spacing: 8) {
+                    ForEach(diagnosis.actions) { action in
+                        Button(action.label) {
+                            model.performRecoveryAction(action)
+                        }
+                        .buttonStyle(RetroButtonStyle(prominent: action.isProminent))
+                        .disabled(model.runner.isRunning)
+                    }
+                    Spacer(minLength: 0)
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RetroPalette.paper)
+    }
+
+    private var accentColor: Color {
+        switch diagnosis.category {
+        case .missingTool, .youtubeSignInRequired, .browserCookiesExpired:
+            return RetroPalette.amber
+        case .browserPermissionDenied, .browserProfileMissing, .browserKeychainOrLock, .networkFailure, .appleMusicAuthFailure, .serviceDeclined, .commandFailed:
+            return RetroPalette.red
+        }
     }
 }
 
@@ -98,6 +163,10 @@ private struct Sidebar: View {
                     .font(.retro(10))
                     .foregroundStyle(RetroPalette.ink.opacity(0.72))
                     .fixedSize(horizontal: false, vertical: true)
+                Text("Made by Morad")
+                    .font(.retro(9.5, weight: .semibold))
+                    .foregroundStyle(RetroPalette.ink.opacity(0.55))
+                    .padding(.top, 2)
             }
             .padding(14)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -135,7 +204,7 @@ private struct TitleBar: View {
         case .download: return "One link in; a visible command out."
         case .setup: return "Detect, install, and update the tools MediaDock orchestrates."
         case .cookies: return "Account access stays in your browser or in a file you choose."
-        case .troubleshooting: return "Start with versions, then isolate account and network failures."
+        case .troubleshooting: return "Start with versions, then isolate permissions, account, and network failures."
         }
     }
 }
@@ -159,9 +228,12 @@ private struct ActivityConsole: View {
                     .buttonStyle(RetroButtonStyle())
                 Button("Export log") { model.exportLog() }
                     .buttonStyle(RetroButtonStyle())
-                Button("Clear") { model.runner.clear() }
-                    .buttonStyle(RetroButtonStyle())
-                    .disabled(model.runner.isRunning)
+                Button("Clear") {
+                    model.runner.clear()
+                    model.lastDiagnosis = nil
+                }
+                .buttonStyle(RetroButtonStyle())
+                .disabled(model.runner.isRunning)
             }
             .padding(.horizontal, 10)
             .frame(height: 38)

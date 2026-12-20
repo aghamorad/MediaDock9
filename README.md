@@ -37,7 +37,7 @@ Use it only for media you are legally entitled and contractually permitted to do
 
 ## Quick start
 
-Download `MediaDock9-0.3.2-App.zip` from the [latest release](https://github.com/aghamorad/MediaDock9/releases/latest), unzip it, and move **MediaDock 9.app** to Applications.
+Download `MediaDock9-0.4.0-App.zip` from the [latest release](https://github.com/aghamorad/MediaDock9/releases/latest), unzip it, and move **MediaDock 9.app** to Applications.
 
 The app was built for Apple Silicon. Because it is an ad-hoc-signed development build rather than a notarized public release, macOS may initially decline to open it on a different Mac. You can inspect the source and build it locally instead:
 
@@ -85,7 +85,8 @@ The build script keeps compiler caches in the project. It also recognizes the sp
 | `RootView.swift` | window shell, sidebar, command-review sheet, permanent activity console |
 | `MainViews.swift` | Download, Setup, Cookies, and Troubleshooting screens |
 | `RetroTheme.swift` | sparse platinum-gray controls, inset/raised borders, status lights, typography |
-| `SelfCheck.swift` | isolated checks for URL detection, quoting, and all three command builders |
+| `MediaDockDiagnostics.swift` | read-only browser profile & macOS permission probe, `pipx --short` parser, and actionable error classifier |
+| `SelfCheck.swift` | isolated checks for URL detection, quoting, pipx/Chrome profile parsing, error classification, and all three command builders |
 
 `AppModel` creates an argument array for `Process`; it does not concatenate user input into a shell command. The shell-quoted text in the interface is a faithful copy/paste representation of that executable and argument array.
 
@@ -146,7 +147,7 @@ Available controls include:
 - embedded metadata and thumbnail;
 - manual and automatic subtitles with a visible language pattern;
 - `archive.txt` duplicate history;
-- `--cookies-from-browser BROWSER` for authorized sign-in cases.
+- `--cookies-from-browser BROWSER` (or `BROWSER:PROFILE` for Chrome/Chromium profiles) for authorized sign-in cases, with live macOS permission checks and a Chrome profile picker.
 
 MediaDock adds `--no-overwrites`. It does not delete partial or existing media files. Current options are grounded in the official [yt-dlp README](https://github.com/yt-dlp/yt-dlp/blob/master/README.md) and [cookie FAQ](https://github.com/yt-dlp/yt-dlp/wiki/FAQ).
 

@@ -6,6 +6,32 @@ struct DownloadView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 12) {
+                if let missingSummary = missingToolsSummary {
+                    RetroPanel(title: "Setup Required · \(MacHardwareProfile.displayLabel)") {
+                        HStack(alignment: .center, spacing: 10) {
+                            StatusLight(color: RetroPalette.amber)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("Missing \(missingSummary) for this \(MacHardwareProfile.kind) Mac.")
+                                    .font(.retro(11, weight: .bold))
+                                Text(model.resolvedExecutablePath(for: .homebrew) != nil
+                                     ? "Click Install Missing Tools to install what’s needed right inside MediaDock 9, with full command review before anything runs."
+                                     : "Homebrew is not installed yet. Click Complete Setup in Terminal to install Homebrew and every media tool in one step.")
+                                    .font(.retro(10))
+                                    .foregroundStyle(RetroPalette.ink.opacity(0.72))
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer(minLength: 8)
+                            Button(model.resolvedExecutablePath(for: .homebrew) != nil ? "Install Missing Tools" : "Complete Setup in Terminal") {
+                                model.requestInstallMissing(for: model.effectiveSource)
+                            }
+                            .buttonStyle(RetroButtonStyle(prominent: true))
+                            .disabled(model.runner.isRunning)
+                            Button("Setup") { model.section = .setup }
+                                .buttonStyle(RetroButtonStyle())
+                        }
+                    }
+                }
+
                 RetroPanel(title: "Link & source") {
                     RetroTextField(placeholder: "Paste a YouTube, Spotify, or Apple Music URL", text: $model.urlText)
                     HStack(spacing: 10) {
@@ -149,13 +175,7 @@ struct DownloadView: View {
                 }
                 Toggle("Use browser sign-in cookies", isOn: $model.useYouTubeCookies).toggleStyle(.checkbox)
                 if model.useYouTubeCookies {
-                    PropertyRow(label: "Browser") {
-                        Picker("Browser", selection: $model.browserChoice) {
-                            ForEach(BrowserChoice.allCases) { Text($0.label).tag($0) }
-                        }.labelsHidden().frame(width: 180)
-                        Button("Cookie help") { model.section = .cookies }
-                            .buttonStyle(RetroButtonStyle())
-                    }
+                    BrowserCookieControls()
                 }
             case .spotify:
                 Text("SpotDL writes Spotify metadata and cover art as part of its matching workflow.")
@@ -197,28 +217,157 @@ struct DownloadView: View {
         }
     }
 
+    private var missingToolsSummary: String? {
+        guard !model.isScanning else { return nil }
+        let missing = model.missingRequiredDependencies(for: model.effectiveSource).map(\.title)
+        return missing.isEmpty ? nil : missing.joined(separator: ", ")
+    }
+
     private var detectionColor: Color {
         if model.sourceChoice != .automatic { return RetroPalette.ink.opacity(0.72) }
         return MediaSource.detect(from: model.urlText) == nil && !model.urlText.isEmpty ? RetroPalette.red : RetroPalette.ink.opacity(0.72)
     }
 }
 
+struct BrowserCookieControls: View {
+    @EnvironmentObject private var model: AppModel
+    var showCookieHelpButton: Bool = true
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            PropertyRow(label: "Browser") {
+                Picker("Browser", selection: $model.browserChoice) {
+                    ForEach(BrowserChoice.allCases) { Text($0.label).tag($0) }
+                }
+                .labelsHidden()
+                .frame(width: 180)
+
+                Button("Recheck") { model.refreshBrowserAccess() }
+                    .buttonStyle(RetroButtonStyle())
+
+                if showCookieHelpButton {
+                    Button("Cookie help") { model.section = .cookies }
+                        .buttonStyle(RetroButtonStyle())
+                }
+            }
+
+            if model.browserChoice.supportsNamedProfiles && !model.availableBrowserProfiles.isEmpty {
+                PropertyRow(label: "Profile") {
+                    Picker("Profile", selection: $model.browserProfileDirectory) {
+                        if !model.browserProfileDirectory.isEmpty
+                            && !model.availableBrowserProfiles.contains(where: { $0.directoryName == model.browserProfileDirectory }) {
+                            Text("Missing: \(model.browserProfileDirectory)").tag(model.browserProfileDirectory)
+                        }
+                        ForEach(model.availableBrowserProfiles) { profile in
+                            Text(profile.pickerLabel).tag(profile.directoryName)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 260)
+                }
+            }
+
+            if let access = model.browserAccessState {
+                HStack(alignment: .center, spacing: 8) {
+                    StatusLight(color: statusLightColor(for: access))
+                    Text(access.shortStatus)
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(statusTextColor(for: access))
+                    Spacer(minLength: 6)
+                    if case .permissionDenied = access {
+                        Button("Open Full Disk Access") { model.openFullDiskAccessSettings() }
+                            .buttonStyle(RetroButtonStyle(prominent: true))
+                        Button("Show App in Finder") { model.revealCurrentAppInFinder() }
+                            .buttonStyle(RetroButtonStyle())
+                    }
+                }
+                .padding(.top, 2)
+            }
+        }
+    }
+
+    private func statusLightColor(for access: BrowserAccessState) -> Color {
+        switch access {
+        case .ready: return RetroPalette.green
+        case .permissionDenied: return RetroPalette.red
+        case .notInstalled, .noProfilesFound: return RetroPalette.amber
+        }
+    }
+
+    private func statusTextColor(for access: BrowserAccessState) -> Color {
+        switch access {
+        case .ready: return RetroPalette.ink.opacity(0.8)
+        case .permissionDenied: return RetroPalette.red
+        case .notInstalled, .noProfilesFound: return RetroPalette.amber
+        }
+    }
+}
+
 struct SetupView: View {
     @EnvironmentObject private var model: AppModel
+    private let homebrewInstallCommand = #"/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)""#
 
     var body: some View {
         ScrollView {
             VStack(spacing: 12) {
+                RetroPanel(title: "Detected Mac · \(MacHardwareProfile.displayLabel)") {
+                    HStack(alignment: .top, spacing: 10) {
+                        StatusLight(color: model.missingDependencies.isEmpty && !model.dependencies.isEmpty ? RetroPalette.green : RetroPalette.amber)
+                            .padding(.top, 3)
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text("Homebrew folder for this Mac: \(MacHardwareProfile.preferredHomebrewPrefix)/bin")
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(RetroPalette.ink.opacity(0.78))
+                            Text("MediaDock checks Homebrew, pipx, ~/.deno/bin, and user-local command paths automatically, and refreshes whenever you return to this app.")
+                                .font(.retro(11))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer()
+                    }
+
+                    if !model.missingDependencies.isEmpty {
+                        ThinRule()
+                        HStack(spacing: 8) {
+                            if model.resolvedExecutablePath(for: .homebrew) != nil {
+                                Button("Install All Missing (\(model.missingDependencies.count))") {
+                                    model.requestInstallMissing()
+                                }
+                                .buttonStyle(RetroButtonStyle(prominent: true))
+                                .disabled(model.isScanning || model.runner.isRunning)
+                            } else {
+                                Button("Install Homebrew in Terminal") {
+                                    model.openCommandInTerminal(homebrewInstallCommand)
+                                }
+                                .buttonStyle(RetroButtonStyle())
+                            }
+                            Button("Run All-in-One Setup in Terminal") {
+                                model.openCommandInTerminal(MacHardwareProfile.mediaDockQuickSetupCommand)
+                            }
+                            .buttonStyle(RetroButtonStyle(prominent: model.resolvedExecutablePath(for: .homebrew) == nil))
+                            Button("Copy Setup Command") {
+                                model.copy(MacHardwareProfile.mediaDockQuickSetupCommand)
+                            }
+                            .buttonStyle(RetroButtonStyle())
+                            Spacer()
+                        }
+                    }
+                }
+
                 RetroPanel(title: "Setup controls") {
                     HStack {
-                        Text("MediaDock checks standard Apple Silicon, Intel Homebrew, pipx, and user-local command paths.")
+                        Text("MediaDock checks standard Apple Silicon, Intel Homebrew, pipx, ~/.deno/bin, and user-local command paths.")
                             .font(.retro(11))
                         Spacer()
                         Button("Rescan") { model.refreshDependencies() }
                             .buttonStyle(RetroButtonStyle())
                             .disabled(model.isScanning || model.runner.isRunning)
+                        if !model.missingDependencies.isEmpty && model.resolvedExecutablePath(for: .homebrew) != nil {
+                            Button("Install Missing") { model.requestInstallMissing() }
+                                .buttonStyle(RetroButtonStyle(prominent: true))
+                                .disabled(model.isScanning || model.runner.isRunning)
+                        }
                         Button("Update All") { model.requestUpdateAll() }
-                            .buttonStyle(RetroButtonStyle(prominent: true))
+                            .buttonStyle(RetroButtonStyle(prominent: model.missingDependencies.isEmpty))
                             .disabled(model.isScanning || model.runner.isRunning)
                     }
                     Text("Update All touches only MediaDock dependencies confirmed as Homebrew- or pipx-managed. You review every command first.")
@@ -305,8 +454,8 @@ private struct DependencyRow: View {
 
     private var installBlocked: Bool {
         if dependencyID == .homebrew { return false }
-        if dependencyID.pipxPackage != nil { return model.dependency(.pipx)?.isInstalled != true }
-        return model.dependency(.homebrew)?.isInstalled != true
+        if dependencyID.pipxPackage != nil { return model.resolvedExecutablePath(for: .pipx) == nil }
+        return model.resolvedExecutablePath(for: .homebrew) == nil
     }
 }
 
@@ -316,6 +465,19 @@ struct CookiesView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 12) {
+                RetroPanel(title: "YouTube · browser sign-in & profile") {
+                    Text("yt-dlp reads cookies directly from your selected browser and profile at run time. MediaDock never copies, logs, or exports your cookie contents, and never silently switches profiles.")
+                        .font(.retro(11))
+                        .fixedSize(horizontal: false, vertical: true)
+                    Toggle("Use browser cookies for YouTube downloads", isOn: $model.useYouTubeCookies)
+                        .toggleStyle(.checkbox)
+                    BrowserCookieControls(showCookieHelpButton: false)
+                    Text("If macOS reports “blocked” for Chrome or Safari, grant Full Disk Access to MediaDock 9 in System Settings → Privacy & Security → Full Disk Access and reopen the app. macOS may also ask once for Keychain access to “Chrome Safe Storage”.")
+                        .font(.retro(10))
+                        .foregroundStyle(RetroPalette.ink.opacity(0.68))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
                 RetroPanel(title: "Apple Music · cookies.txt") {
                     StepLine(number: 1, text: "Open music.apple.com in a browser and sign in to the Apple Music subscription you intend to use.")
                     StepLine(number: 2, text: "Export only after you are signed in. Gamdl requires Netscape/Mozilla cookie-file format; use the export method linked in Gamdl's own instructions.")
@@ -351,28 +513,10 @@ struct CookiesView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
-                RetroPanel(title: "YouTube · browser sign-in") {
-                    Text("yt-dlp can ask the selected browser for its cookie database at run time. MediaDock passes only --cookies-from-browser and the browser name; no exported cookie file is created by this app.")
-                        .font(.retro(11))
-                        .fixedSize(horizontal: false, vertical: true)
-                    Toggle("Use browser cookies for YouTube downloads", isOn: $model.useYouTubeCookies)
-                        .toggleStyle(.checkbox)
-                    PropertyRow(label: "Browser") {
-                        Picker("Browser", selection: $model.browserChoice) {
-                            ForEach(BrowserChoice.allCases) { Text($0.label).tag($0) }
-                        }
-                        .labelsHidden()
-                        .frame(width: 180)
-                    }
-                    Text("Use this only for sign-in-required media you are authorized to access. Chromium-family browsers may lock their cookie database while open; quitting the browser and retrying can resolve that specific error.")
-                        .font(.retro(10))
-                        .foregroundStyle(RetroPalette.ink.opacity(0.68))
-                }
-
                 RetroPanel(title: "What the app stores") {
-                    PrivacyRow(item: "Stored", detail: "Cookie-file path, selected browser name, output folders, and download-option preferences.")
-                    PrivacyRow(item: "Not stored", detail: "Cookie contents, Apple or Google passwords, tokens copied from logs, or a private command history file.")
-                    PrivacyRow(item: "Visible", detail: "The exact command line, which includes the cookie-file path but never the file's contents.")
+                    PrivacyRow(item: "Stored", detail: "Cookie-file path, selected browser and profile folder name, output folders, and download-option preferences.")
+                    PrivacyRow(item: "Not stored", detail: "Cookie contents, Apple or Google passwords, emails, tokens copied from logs, or a private command history file.")
+                    PrivacyRow(item: "Visible", detail: "The exact command line, which shows the browser/profile name or cookie-file path but never the cookie contents.")
                 }
             }
             .padding(14)
@@ -415,46 +559,53 @@ struct TroubleshootingView: View {
         ScrollView {
             VStack(spacing: 10) {
                 TroubleCard(
-                    title: "1 · Update first",
-                    symptom: "Extraction failures, unsupported URLs, or behavior that changed suddenly.",
-                    recovery: "Open Setup, rescan, review Update All, and run it. yt-dlp and service-facing Python tools change often."
+                    title: "1 · Chrome / Safari cookies blocked by macOS",
+                    symptom: "yt-dlp reports “could not find chrome cookies database” or “Operation not permitted” even when Chrome is installed.",
+                    recovery: "macOS protects Chrome’s and Safari’s cookie folders from apps without Full Disk Access. Add MediaDock 9 in Privacy & Security → Full Disk Access, reopen the app, then pick the Chrome profile signed into YouTube."
+                ) {
+                    VStack(alignment: .trailing, spacing: 6) {
+                        Button("Open Full Disk Access") { model.openFullDiskAccessSettings() }
+                            .buttonStyle(RetroButtonStyle(prominent: true))
+                        Button("Show App in Finder") { model.revealCurrentAppInFinder() }
+                            .buttonStyle(RetroButtonStyle())
+                    }
+                }
+
+                TroubleCard(
+                    title: "2 · YouTube asks for sign-in",
+                    symptom: "“Sign in to confirm you're not a bot,” age restriction, or members-only rejection.",
+                    recovery: "YouTube challenges unsigned downloads on VPNs and shared networks. Enable browser cookies, select the exact Chrome (or other browser) profile signed into YouTube, and retry once."
+                ) {
+                    Button("Cookie settings") { model.section = .cookies }
+                        .buttonStyle(RetroButtonStyle())
+                }
+
+                TroubleCard(
+                    title: "3 · Update or install missing tools",
+                    symptom: "Extraction failures, HTTP 403, missing yt-dlp/Deno/FFmpeg, or behavior that changed suddenly.",
+                    recovery: "Open Setup, rescan, and run Install Missing or Update All. yt-dlp, Deno, SpotDL, and Gamdl change often."
                 ) {
                     Button("Open Setup") { model.section = .setup }
                         .buttonStyle(RetroButtonStyle())
                 }
 
                 TroubleCard(
-                    title: "2 · Cookie or token rejected",
+                    title: "4 · Apple Music cookie or token rejected",
                     symptom: "Gamdl reports missing media-user-token, unauthorized, subscription, storefront, or cookie errors.",
                     recovery: "Sign in again at music.apple.com, create a fresh Netscape-format cookie export, choose the new file, then retry. Never paste cookie contents into the activity log."
                 ) {
-                    Button("Cookie help") { model.section = .cookies }
+                    Button("Cookie settings") { model.section = .cookies }
                         .buttonStyle(RetroButtonStyle())
                 }
 
                 TroubleCard(
-                    title: "3 · YouTube asks for sign-in",
-                    symptom: "“Sign in to confirm you're not a bot,” age restriction, members-only, or cookie database errors.",
-                    recovery: "Enable browser cookies, select the browser in which you are signed in, and retry. If the browser database is locked, quit that browser once and retry."
-                ) {
-                    Button("Cookie help") { model.section = .cookies }
-                        .buttonStyle(RetroButtonStyle())
-                }
-
-                TroubleCard(
-                    title: "4 · Read timeout or stalled fragments",
-                    symptom: "ReadTimeout, TLS/network failures, repeated fragment retries, or progress that remains at zero.",
-                    recovery: "Stop cleanly, confirm the network works in the browser, disable unstable proxy/VPN routing for a controlled retry, then update the tool. Partial files are left for inspection rather than silently removed."
-                )
-
-                TroubleCard(
-                    title: "5 · Command exists in Terminal but not here",
-                    symptom: "Setup says Missing although the same command works in an interactive shell.",
-                    recovery: "Rescan. MediaDock checks /opt/homebrew/bin, /usr/local/bin, ~/.local/bin, recent user Python bin folders, and the inherited PATH. If installed elsewhere, link it into one of those locations or update it with its original manager."
+                    title: "5 · Read timeout or network failures",
+                    symptom: "ReadTimeout, TLS/DNS failures, repeated fragment retries, or progress that stays at zero.",
+                    recovery: "Stop cleanly, confirm the link opens in your browser, switch VPN route if needed, and retry once. Partial files are left for inspection rather than silently removed."
                 )
 
                 RetroPanel(title: "Diagnostic summary") {
-                    Text("This report contains tool versions and executable paths, but no cookie contents or pasted URL.")
+                    Text("This report contains tool versions, executable paths, and browser access status—never cookie contents or pasted URLs.")
                         .font(.retro(11))
                     Text(model.diagnosticSummary())
                         .font(.system(size: 10, design: .monospaced))
@@ -468,6 +619,21 @@ struct TroubleshootingView: View {
                         Button("Copy summary") { model.copy(model.diagnosticSummary()) }
                             .buttonStyle(RetroButtonStyle(prominent: true))
                         Spacer()
+                    }
+                }
+
+                RetroPanel(title: "More Apps by Morad") {
+                    HStack(spacing: 8) {
+                        Button("Housekeeper") { model.openWebPage("https://github.com/aghamorad/Housekeeper") }
+                            .buttonStyle(RetroButtonStyle())
+                        Button("Bookbind") { model.openWebPage("https://github.com/aghamorad/bookbind") }
+                            .buttonStyle(RetroButtonStyle())
+                        Button("RouteSweep") { model.openWebPage("https://github.com/aghamorad/routesweep") }
+                            .buttonStyle(RetroButtonStyle())
+                        Spacer()
+                        Text("Made by Morad")
+                            .font(.retro(10, weight: .semibold))
+                            .foregroundStyle(RetroPalette.ink.opacity(0.65))
                     }
                 }
             }
