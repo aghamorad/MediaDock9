@@ -318,7 +318,7 @@ struct SetupView: View {
                             Text("Homebrew folder for this Mac: \(MacHardwareProfile.preferredHomebrewPrefix)/bin")
                                 .font(.system(size: 10, weight: .semibold, design: .monospaced))
                                 .foregroundStyle(RetroPalette.ink.opacity(0.78))
-                            Text("MediaDock checks Homebrew, pipx, ~/.deno/bin, and user-local command paths automatically, and refreshes whenever you return to this app.")
+                            Text("MediaDock checks Homebrew, its private SpotDL environment, ~/.local/bin, ~/.deno/bin, and user-local paths automatically (no pipx required).")
                                 .font(.retro(11))
                                 .fixedSize(horizontal: false, vertical: true)
                         }
@@ -355,7 +355,7 @@ struct SetupView: View {
 
                 RetroPanel(title: "Setup controls") {
                     HStack {
-                        Text("MediaDock checks standard Apple Silicon, Intel Homebrew, pipx, ~/.deno/bin, and user-local command paths.")
+                        Text("MediaDock checks Apple Silicon/Intel Homebrew, its private SpotDL environment, ~/.local/bin, and ~/.deno/bin (no pipx needed).")
                             .font(.retro(11))
                         Spacer()
                         Button("Rescan") { model.refreshDependencies() }
@@ -370,7 +370,7 @@ struct SetupView: View {
                             .buttonStyle(RetroButtonStyle(prominent: model.missingDependencies.isEmpty))
                             .disabled(model.isScanning || model.runner.isRunning)
                     }
-                    Text("Update All touches only MediaDock dependencies confirmed as Homebrew- or pipx-managed. You review every command first.")
+                    Text("Update All touches only MediaDock dependencies confirmed as Homebrew-, uv-, App Venv-, or legacy pipx-managed. You review every command first.")
                         .font(.retro(10))
                         .foregroundStyle(RetroPalette.ink.opacity(0.68))
                 }
@@ -454,7 +454,11 @@ private struct DependencyRow: View {
 
     private var installBlocked: Bool {
         if dependencyID == .homebrew { return false }
-        if dependencyID.pipxPackage != nil { return model.resolvedExecutablePath(for: .pipx) == nil }
+        if dependencyID.installsViaPythonEnv {
+            return RuntimeEnvironment.locate("uv") == nil
+                && RuntimeEnvironment.locate("python3") == nil
+                && model.resolvedExecutablePath(for: .homebrew) == nil
+        }
         return model.resolvedExecutablePath(for: .homebrew) == nil
     }
 }

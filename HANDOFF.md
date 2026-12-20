@@ -1,5 +1,14 @@
 # MediaDock 9 — Project Handoff
 
+## 2026-12-20 — v0.4.1 (build 10): Zero `pipx` Requirement (`gamdl` via Homebrew, `spotdl` via `uv` or Private App Venv)
+
+- **Synced downstream from Housekeeper `0.38.27` (build `103`)**:
+  - Removed `pipx` as a required Setup dependency (`DependencyID.allCases` is now 6 clean rows: `Homebrew`, `FFmpeg`, `Deno`, `yt-dlp`, `Gamdl`, `SpotDL`).
+  - `Gamdl` now installs directly via Homebrew (`brew install gamdl`).
+  - `SpotDL` installs via `uv tool install spotdl` (when `uv` is present) or into MediaDock's own private virtual environment (`~/Library/Application Support/MediaDock9/venv/spotdl`, managed as `App Venv`).
+  - Legacy `pipx` installs of `spotdl` / `gamdl` remain cleanly detected as `MANAGED` and updated by **Update All**.
+- **Verified:** `scripts/check_harness.py` `9/9`, `zsh scripts/build_app.sh` PASS, `--self-test` PASS, `scan_ui_slop.py` `0 BAN / 0 WARN`, packaged `MediaDock9-0.4.1-App.zip` (`SHA256: 792065019003166ce4469a9eb47a81909f4f020f6785a2e9572f6917fb39d6f2`), installed `/Applications/MediaDock 9.app`, visually verified live 6-row Setup screenshot.
+
 ## 2026-12-20 — v0.4.0 (build 9): End-to-End Setup, Chrome Profile Picker, macOS Permission Detection & Actionable Recovery Banner
 
 - **Synced downstream from mother app Housekeeper `0.38.26` (build `102`)** per C3PO Rule 12.

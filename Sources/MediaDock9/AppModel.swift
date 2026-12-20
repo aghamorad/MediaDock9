@@ -319,50 +319,34 @@ final class AppModel: ObservableObject {
             return
         }
 
-        guard let brewPath = resolvedExecutablePath(for: .homebrew) else {
+        let needsHomebrew = missing.contains(where: { $0 == .homebrew || $0.brewFormula != nil })
+        let brewPath = resolvedExecutablePath(for: .homebrew)
+        if needsHomebrew && brewPath == nil {
             openCommandInTerminal(MacHardwareProfile.mediaDockQuickSetupCommand)
             return
         }
 
-        let brewDir = (brewPath as NSString).deletingLastPathComponent
-        let expectedPipxPath = (brewDir as NSString).appendingPathComponent("pipx")
         var commands: [CommandSpec] = []
-
-        let needsPipx = missing.contains(.pipx) || (missing.contains(where: { $0.pipxPackage != nil }) && resolvedExecutablePath(for: .pipx) == nil)
-        if needsPipx {
-            commands.append(CommandSpec(
-                name: "Install pipx",
-                executable: brewPath,
-                arguments: ["install", "pipx"],
-                explanation: "Homebrew installs pipx so SpotDL and Gamdl stay isolated in their own Python environments."
-            ))
-            commands.append(CommandSpec(
-                name: "Add pipx apps to your shell path",
-                executable: expectedPipxPath,
-                arguments: ["ensurepath"],
-                explanation: "pipx registers ~/.local/bin so Python media tools are easy to find."
-            ))
+        if let brewPath {
+            let brewDir = (brewPath as NSString).deletingLastPathComponent
+            for id in [DependencyID.ffmpeg, .deno, .ytDlp, .gamdl] where missing.contains(id) {
+                guard let formula = id.brewFormula else { continue }
+                commands.append(CommandSpec(
+                    name: "Install \(id.title)",
+                    executable: brewPath,
+                    arguments: ["install", formula],
+                    explanation: "Homebrew downloads \(id.title), verifies its package, and links it into \(brewDir)."
+                ))
+            }
         }
 
-        for id in [DependencyID.ffmpeg, .deno, .ytDlp] where missing.contains(id) {
-            guard let formula = id.brewFormula else { continue }
-            commands.append(CommandSpec(
-                name: "Install \(id.title)",
-                executable: brewPath,
-                arguments: ["install", formula],
-                explanation: "Homebrew downloads \(id.title), verifies its package, and links it into \(brewDir)."
-            ))
-        }
-
-        let pipxExecutable = resolvedExecutablePath(for: .pipx) ?? expectedPipxPath
-        for id in [DependencyID.spotdl, .gamdl] where missing.contains(id) {
-            guard let package = id.pipxPackage else { continue }
-            commands.append(CommandSpec(
-                name: "Install \(id.title)",
-                executable: pipxExecutable,
-                arguments: ["install", package],
-                explanation: "pipx installs \(id.title) into an isolated Python environment."
-            ))
+        if missing.contains(.spotdl) {
+            do {
+                commands += try spotdlInstallCommands(brewPath: brewPath)
+            } catch {
+                alertMessage = error.localizedDescription
+                return
+            }
         }
 
         guard !commands.isEmpty else {
@@ -378,7 +362,7 @@ final class AppModel: ObservableObject {
         do {
             let commands = try updateCommands()
             guard !commands.isEmpty else {
-                throw AppIssue.message("No Homebrew- or pipx-managed MediaDock tools are currently available to update.")
+                throw AppIssue.message("No Homebrew-, uv-, App Venv-, or pipx-managed MediaDock tools are currently available to update.")
             }
             pendingCommands = commands
             reviewTitle = "Update managed tools"
@@ -757,6 +741,51 @@ final class AppModel: ObservableObject {
         )
     }
 
+    private func spotdlInstallCommands(brewPath: String?) throws -> [CommandSpec] {
+        if let uvPath = RuntimeEnvironment.locate("uv") {
+            return [CommandSpec(
+                name: "Install SpotDL via uv",
+                executable: uvPath,
+                arguments: ["tool", "install", "spotdl"],
+                explanation: "uv installs SpotDL into its own isolated Python environment and links it into ~/.local/bin (no pipx needed)."
+            )]
+        }
+
+        let venvRoot = MediaDockManagedVenv.spotdlRootURL
+        try FileManager.default.createDirectory(at: venvRoot.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+        var commands: [CommandSpec] = []
+        let pythonExecutable: String
+        if let existingPython = RuntimeEnvironment.locate("python3") {
+            pythonExecutable = existingPython
+        } else if let brewPath {
+            let brewDir = (brewPath as NSString).deletingLastPathComponent
+            commands.append(CommandSpec(
+                name: "Install Python 3",
+                executable: brewPath,
+                arguments: ["install", "python"],
+                explanation: "Homebrew installs Python 3 so MediaDock can create an isolated SpotDL environment."
+            ))
+            pythonExecutable = (brewDir as NSString).appendingPathComponent("python3")
+        } else {
+            throw AppIssue.message("Install Homebrew or Python 3 first so MediaDock can create an isolated SpotDL environment.")
+        }
+
+        commands.append(CommandSpec(
+            name: "Create private SpotDL environment",
+            executable: pythonExecutable,
+            arguments: ["-m", "venv", venvRoot.path],
+            explanation: "Creates an isolated Python folder inside Application Support/MediaDock9 so SpotDL never conflicts with other Python packages."
+        ))
+        commands.append(CommandSpec(
+            name: "Install SpotDL",
+            executable: MediaDockManagedVenv.spotdlPipPath,
+            arguments: ["install", "--upgrade", "spotdl"],
+            explanation: "Installs SpotDL inside MediaDock’s private environment (no pipx required)."
+        ))
+        return commands
+    }
+
     private func installCommands(for dependencyID: DependencyID) throws -> [CommandSpec] {
         if resolvedExecutablePath(for: dependencyID) != nil {
             refreshDependencies()
@@ -774,38 +803,20 @@ final class AppModel: ObservableObject {
             )]
         }
 
+        if dependencyID.installsViaPythonEnv {
+            return try spotdlInstallCommands(brewPath: resolvedExecutablePath(for: .homebrew))
+        }
+
         guard let brewPath = resolvedExecutablePath(for: .homebrew) else {
             throw AppIssue.message("Install Homebrew first; it is the manager used for this dependency.")
         }
 
         if let formula = dependencyID.brewFormula {
-            var commands = [CommandSpec(
+            return [CommandSpec(
                 name: "Install \(dependencyID.title)",
                 executable: brewPath,
                 arguments: ["install", formula],
                 explanation: "Homebrew downloads \(dependencyID.title), verifies its package, and links its executable into Homebrew's bin folder."
-            )]
-            if dependencyID == .pipx {
-                let pipxPath = ((brewPath as NSString).deletingLastPathComponent as NSString).appendingPathComponent("pipx")
-                commands.append(CommandSpec(
-                    name: "Add pipx apps to your shell path",
-                    executable: pipxPath,
-                    arguments: ["ensurepath"],
-                    explanation: "pipx adds its application directory to your shell configuration. It does not install a Python app yet."
-                ))
-            }
-            return commands
-        }
-
-        if let package = dependencyID.pipxPackage {
-            guard let pipxPath = resolvedExecutablePath(for: .pipx) else {
-                throw AppIssue.message("Install pipx first so \(dependencyID.title) can live in an isolated Python environment.")
-            }
-            return [CommandSpec(
-                name: "Install \(dependencyID.title)",
-                executable: pipxPath,
-                arguments: ["install", package],
-                explanation: "pipx downloads \(dependencyID.title) into its own Python environment and exposes only the command-line app."
             )]
         }
 
@@ -815,9 +826,12 @@ final class AppModel: ObservableObject {
     private func updateCommands() throws -> [CommandSpec] {
         var commands: [CommandSpec] = []
         let brewPath = resolvedExecutablePath(for: .homebrew)
-        let pipxPath = resolvedExecutablePath(for: .pipx)
+        let uvPath = RuntimeEnvironment.locate("uv")
+        let pipxPath = RuntimeEnvironment.locate("pipx")
         let managedBrewTools = dependencies.filter { $0.manager == .homebrew && $0.id.brewFormula != nil }
-        let managedPipxTools = dependencies.filter { $0.manager == .pipx && $0.id.pipxPackage != nil }
+        let managedAppVenvTools = dependencies.filter { $0.manager == .appVenv && $0.id.pythonPackage != nil }
+        let managedUVTools = dependencies.filter { $0.manager == .uv && $0.id.pythonPackage != nil }
+        let managedPipxTools = dependencies.filter { $0.manager == .pipx && $0.id.pythonPackage != nil }
 
         if let brewPath, !managedBrewTools.isEmpty {
             commands.append(CommandSpec(
@@ -837,9 +851,31 @@ final class AppModel: ObservableObject {
             }
         }
 
+        for status in managedAppVenvTools {
+            guard let package = status.id.pythonPackage else { continue }
+            commands.append(CommandSpec(
+                name: "Update \(status.id.title)",
+                executable: MediaDockManagedVenv.spotdlPipPath,
+                arguments: ["install", "--upgrade", package],
+                explanation: "Upgrades \(package) inside MediaDock’s private Python environment."
+            ))
+        }
+
+        if let uvPath {
+            for status in managedUVTools {
+                guard let package = status.id.pythonPackage else { continue }
+                commands.append(CommandSpec(
+                    name: "Update \(status.id.title)",
+                    executable: uvPath,
+                    arguments: ["tool", "upgrade", package],
+                    explanation: "Upgrades the isolated \(package) tool managed by uv."
+                ))
+            }
+        }
+
         if let pipxPath {
             for status in managedPipxTools {
-                guard let package = status.id.pipxPackage else { continue }
+                guard let package = status.id.pythonPackage else { continue }
                 commands.append(CommandSpec(
                     name: "Update \(status.id.title)",
                     executable: pipxPath,

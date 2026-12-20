@@ -25,6 +25,7 @@ else:
     fail("Info.plist missing version/build")
 
 diag = read("Sources/MediaDock9/MediaDockDiagnostics.swift")
+models = read("Sources/MediaDock9/Models.swift")
 app_model = read("Sources/MediaDock9/AppModel.swift")
 runtime = read("Sources/MediaDock9/CommandRuntime.swift")
 root_view = read("Sources/MediaDock9/RootView.swift")
@@ -32,10 +33,15 @@ main_views = read("Sources/MediaDock9/MainViews.swift")
 updates = read("Sources/MediaDock9/Updates.swift")
 self_check = read("Sources/MediaDock9/SelfCheck.swift")
 
-if all(tok in diag for tok in ["parsePipxManagedPackages", "parseChromiumProfiles", "ytDlpCookieArgument", "diagnosePreFlightBrowserIssue", "MediaDockErrorClassifier"]):
-    ok("MediaDockDiagnostics covers pipx parsing, Chromium profiles, pre-flight permissions, and error classification")
+if all(tok in diag for tok in ["parsePipxManagedPackages", "parseUVManagedTools", "parseChromiumProfiles", "ytDlpCookieArgument", "diagnosePreFlightBrowserIssue", "MediaDockErrorClassifier"]):
+    ok("MediaDockDiagnostics covers uv/pipx parsing, Chromium profiles, pre-flight permissions, and error classification")
 else:
     fail("MediaDockDiagnostics missing required parsers or classifier")
+
+if 'case .gamdl: return "gamdl"' in models and "case .pipx" not in models and "MediaDockManagedVenv" in runtime:
+    ok("Zero-pipx dependency model verified (gamdl via Homebrew, spotdl via uv or MediaDockManagedVenv)")
+else:
+    fail("Zero-pipx dependency model check failed (Models.swift or CommandRuntime.swift)")
 
 if "parsePipxManagedPackages" in runtime and "withTaskGroup" in runtime and "lastRunLines" in runtime:
     ok("CommandRuntime uses concurrent scanning, fixed pipx parser, and per-run log capture")
