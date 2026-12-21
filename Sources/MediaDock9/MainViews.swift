@@ -635,9 +635,7 @@ struct TroubleshootingView: View {
                         Button("RouteSweep") { model.openWebPage("https://github.com/aghamorad/routesweep") }
                             .buttonStyle(RetroButtonStyle())
                         Spacer()
-                        Text("Made by Morad")
-                            .font(.retro(10, weight: .semibold))
-                            .foregroundStyle(RetroPalette.ink.opacity(0.65))
+                        BenignMonsterSignature()
                     }
                 }
             }

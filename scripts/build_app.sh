@@ -72,6 +72,7 @@ mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 cp "$PRODUCT" "$APP_DIR/Contents/MacOS/MediaDock9"
 cp "$PROJECT_DIR/Info.plist" "$APP_DIR/Contents/Info.plist"
 cp "$PROJECT_DIR/Resources/AppIcon-1024.png" "$APP_DIR/Contents/Resources/AppIcon-1024.png"
+cp "$PROJECT_DIR/Resources/benign-monster-octopus.png" "$APP_DIR/Contents/Resources/benign-monster-octopus.png"
 codesign --force --deep --sign - "$APP_DIR"
 
 print "$APP_DIR"

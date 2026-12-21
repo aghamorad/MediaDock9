@@ -163,15 +163,44 @@ private struct Sidebar: View {
                     .font(.retro(10))
                     .foregroundStyle(RetroPalette.ink.opacity(0.72))
                     .fixedSize(horizontal: false, vertical: true)
-                Text("Made by Morad")
-                    .font(.retro(9.5, weight: .semibold))
-                    .foregroundStyle(RetroPalette.ink.opacity(0.55))
+                BenignMonsterSignature()
                     .padding(.top, 2)
             }
             .padding(14)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .background(RetroPalette.chrome)
+    }
+}
+
+/// Barely-there Benign Monster maker's signature (auto-tinted template octopus + 7.5pt muted label).
+struct BenignMonsterSignature: View {
+    private static let mark: NSImage? = {
+        guard let url = Bundle.main.url(forResource: "benign-monster-octopus", withExtension: "png"),
+              let raw = NSImage(contentsOf: url) else { return nil }
+        let copy = (raw.copy() as? NSImage) ?? raw
+        copy.isTemplate = true
+        return copy
+    }()
+
+    var body: some View {
+        HStack(spacing: 3.5) {
+            if let img = Self.mark {
+                Image(nsImage: img)
+                    .renderingMode(.template)
+                    .interpolation(.high)
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .frame(height: 9)
+                    .accessibilityHidden(true)
+            }
+            Text("Made by Morad")
+                .font(.system(size: 7.5, weight: .regular))
+        }
+        .foregroundStyle(RetroPalette.ink.opacity(0.30))
+        .help("Benign Monster")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Made by Morad, Benign Monster")
     }
 }
 
