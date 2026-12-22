@@ -58,10 +58,10 @@ if "RecoveryBanner" in root_view and "Made by Morad" in root_view and "BrowserCo
 else:
     fail("UI missing RecoveryBanner, BrowserCookieControls, or Made by Morad credit")
 
-if "parseExpectedSha256" in updates and "SHA-256" in updates:
-    ok("Self-updater SHA-256 verification present")
+if "parseExpectedSha256" in updates and "isAllowedUpdateURL" in updates and "guard let sumsURL = self.checksumsURL" in updates:
+    ok("Self-updater enforces fail-closed SHA256SUMS.txt & GitHub HTTPS check")
 else:
-    fail("Self-updater SHA-256 check missing")
+    fail("Self-updater fail-closed SHA256SUMS.txt or GitHub HTTPS check missing")
 
 if "parsePipxManagedPackages" in self_check and "chrome:Profile 4" in self_check:
     ok("SelfCheck regression tests cover pipx --short and Chrome profiles")
