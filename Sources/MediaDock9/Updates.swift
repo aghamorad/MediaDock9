@@ -108,10 +108,26 @@ final class UpdateChecker: ObservableObject {
         }
     }
 
+    nonisolated static func isAllowedUpdateURL(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https",
+              let host = url.host?.lowercased() else { return false }
+        return host == "github.com"
+            || host == "objects.githubusercontent.com"
+            || host == "release-assets.githubusercontent.com"
+    }
+
     func installUpdate() {
         guard !isUpdating else { return }
         guard let latest, let downloadURL, let assetName else {
             openRelease()
+            return
+        }
+        guard Self.isAllowedUpdateURL(downloadURL) else {
+            state = .failed("The update download link is not from an official GitHub HTTPS host; update aborted.")
+            return
+        }
+        guard let sumsURL = self.checksumsURL, Self.isAllowedUpdateURL(sumsURL) else {
+            state = .failed("This release is missing SHA256SUMS.txt; refusing to install an unverified update.")
             return
         }
         let targetApp = Bundle.main.bundleURL.path.hasSuffix(".app")
@@ -143,22 +159,20 @@ final class UpdateChecker: ObservableObject {
                 }
                 try FileManager.default.moveItem(at: tmpZip, to: zipURL)
 
-                if let sumsURL = self.checksumsURL {
-                    self.state = .updating("Verifying download integrity (SHA-256)…")
-                    guard let (sumData, sumResp) = try? await URLSession.shared.data(from: sumsURL),
-                          let sumHTTP = sumResp as? HTTPURLResponse, (200..<300).contains(sumHTTP.statusCode),
-                          let sumText = String(data: sumData, encoding: .utf8),
-                          let expected = Self.parseExpectedSha256(sumText, assetName: assetName) else {
-                        try? FileManager.default.removeItem(at: stageDir)
-                        self.state = .failed("Could not verify SHA-256 checksum; update aborted safely.")
-                        return
-                    }
-                    let actual = try Self.sha256Hex(of: zipURL)
-                    guard actual.lowercased() == expected.lowercased() else {
-                        try? FileManager.default.removeItem(at: stageDir)
-                        self.state = .failed("Update failed SHA-256 verification and was discarded.")
-                        return
-                    }
+                self.state = .updating("Verifying download integrity (SHA-256)…")
+                guard let (sumData, sumResp) = try? await URLSession.shared.data(from: sumsURL),
+                      let sumHTTP = sumResp as? HTTPURLResponse, (200..<300).contains(sumHTTP.statusCode),
+                      let sumText = String(data: sumData, encoding: .utf8),
+                      let expected = Self.parseExpectedSha256(sumText, assetName: assetName) else {
+                    try? FileManager.default.removeItem(at: stageDir)
+                    self.state = .failed("Could not verify SHA-256 checksum; update aborted safely.")
+                    return
+                }
+                let actual = try Self.sha256Hex(of: zipURL)
+                guard actual.lowercased() == expected.lowercased() else {
+                    try? FileManager.default.removeItem(at: stageDir)
+                    self.state = .failed("Update failed SHA-256 verification and was discarded.")
+                    return
                 }
 
                 self.state = .updating("Unpacking MediaDock 9 v\(latest)…")
