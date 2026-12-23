@@ -103,9 +103,50 @@ final class UpdateChecker: ObservableObject {
                 checksumsURL = foundSums
                 state = Self.isNewer(released, than: version) ? .stale : .current
             } catch {
-                state = .unknown
+                if let fallbackState = await checkViaRedirect(version: version) {
+                    state = fallbackState
+                } else {
+                    state = .unknown
+                }
             }
         }
+    }
+
+    /// Zero-API-quota fallback when `api.github.com` returns 403/429.
+    private func checkViaRedirect(version: String) async -> State? {
+        var headReq = URLRequest(url: Self.fallback, timeoutInterval: Self.timeout)
+        headReq.httpMethod = "HEAD"
+        headReq.setValue("MediaDock9/\(version)", forHTTPHeaderField: "User-Agent")
+        guard let (_, response) = try? await URLSession.shared.data(for: headReq),
+              let http = response as? HTTPURLResponse,
+              (200...399).contains(http.statusCode),
+              let finalURL = http.url else { return nil }
+        let comps = finalURL.pathComponents
+        guard let idx = comps.firstIndex(of: "tag"), idx + 1 < comps.count else { return nil }
+        let tag = comps[idx + 1]
+        let released = tag.hasPrefix("v") || tag.hasPrefix("V") ? String(tag.dropFirst()) : tag
+        guard !released.isEmpty else { return nil }
+        latest = released
+        releaseURL = finalURL
+        guard Self.isNewer(released, than: version) else { return .current }
+        guard let sumsURL = URL(string: "https://github.com/\(Self.repository)/releases/download/\(tag)/SHA256SUMS.txt"),
+              let (sumsData, sumsResp) = try? await URLSession.shared.data(from: sumsURL),
+              let sHttp = sumsResp as? HTTPURLResponse, (200..<300).contains(sHttp.statusCode),
+              let sumsText = String(data: sumsData, encoding: .utf8) else { return nil }
+        for raw in sumsText.replacingOccurrences(of: "\r\n", with: "\n").split(separator: "\n") {
+            let parts = raw.split(whereSeparator: { $0 == " " || $0 == "\t" })
+            guard parts.count >= 2 else { continue }
+            let name = String(parts.last!).trimmingCharacters(in: CharacterSet(charactersIn: "*"))
+            let low = name.lowercased()
+            if low.hasSuffix(".zip") && !low.contains("source") && (low.contains("app") || low.contains("mediadock")),
+               let dl = URL(string: "https://github.com/\(Self.repository)/releases/download/\(tag)/\(name)") {
+                assetName = name
+                downloadURL = dl
+                checksumsURL = sumsURL
+                return .stale
+            }
+        }
+        return nil
     }
 
     nonisolated static func isAllowedUpdateURL(_ url: URL) -> Bool {
