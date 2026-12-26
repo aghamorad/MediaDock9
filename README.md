@@ -37,7 +37,7 @@ Use it only for media you are legally entitled and contractually permitted to do
 
 ## Quick start
 
-Download `MediaDock9-0.4.1-App.zip` from the [latest release](https://github.com/aghamorad/MediaDock9/releases/latest), unzip it, and move **MediaDock 9.app** to Applications.
+Download the matching `MediaDock9-<version>-App.zip` from the [latest release](https://github.com/aghamorad/MediaDock9/releases/latest), unzip it, and move **MediaDock 9.app** to Applications.
 
 The app was built for Apple Silicon. Because it is an ad-hoc-signed development build rather than a notarized public release, macOS may initially decline to open it on a different Mac. You can inspect the source and build it locally instead:
 
@@ -46,7 +46,7 @@ cd /path/to/MediaDock9
 ./scripts/build_app.sh
 ```
 
-The script compiles a release executable, assembles the `.app`, copies the icon and `Info.plist`, and applies an ad-hoc signature. It writes only inside this project’s `.build` and `dist` folders.
+The script compiles in a fresh scratch directory, stages the app, verifies its ad-hoc signature and offline self-test, and publishes it atomically without overwriting an existing app in `dist`. Preserve the previous build in a reviewed archive or use a fresh checkout for a new build. The in-app update check downloads and verifies the exact stable release ZIP into a new Downloads folder; it does not strip quarantine or replace the installed app automatically. Review the archive before installation.
 
 For development:
 
