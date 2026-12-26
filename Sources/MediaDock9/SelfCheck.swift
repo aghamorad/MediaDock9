@@ -129,7 +129,7 @@ enum SelfCheck {
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         do {
-            let model = AppModel(defaults: defaults)
+            let model = AppModel(defaults: defaults, allowMachineProbes: false)
             var forwardedRunnerChange = false
             let observation = model.objectWillChange.sink {
                 forwardedRunnerChange = true
@@ -140,7 +140,7 @@ enum SelfCheck {
         }
 
         do {
-            let model = AppModel(defaults: defaults)
+            let model = AppModel(defaults: defaults, allowMachineProbes: false)
             model.sourceChoice = .youtube
             model.urlText = "https://youtu.be/example"
             model.mediaKind = .audio
@@ -159,7 +159,7 @@ enum SelfCheck {
         }
 
         do {
-            let model = AppModel(defaults: defaults)
+            let model = AppModel(defaults: defaults, allowMachineProbes: false)
             model.sourceChoice = .spotify
             model.urlText = "https://open.spotify.com/track/example"
             let command = try model.makeDownloadCommand(requireInstalledTool: false)
@@ -171,7 +171,7 @@ enum SelfCheck {
         }
 
         do {
-            let model = AppModel(defaults: defaults)
+            let model = AppModel(defaults: defaults, allowMachineProbes: false)
             model.sourceChoice = .appleMusic
             model.urlText = "https://music.apple.com/us/album/example/123"
             model.appleCookiesPath = "/private/example/cookies.txt"

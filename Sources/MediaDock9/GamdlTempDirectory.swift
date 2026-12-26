@@ -18,7 +18,13 @@ enum GamdlTempDirectory {
         at directory: URL = url,
         fileManager: FileManager = .default
     ) throws -> URL {
-        let directory = directory.standardizedFileURL
+        let original = directory.absoluteURL
+        for location in [original.deletingLastPathComponent(), original] {
+            if (try? fileManager.destinationOfSymbolicLink(atPath: location.path)) != nil {
+                throw issue(at: location, detail: "A private cache folder cannot be a symbolic link.")
+            }
+        }
+        let directory = original.standardizedFileURL
         var isDirectory: ObjCBool = false
 
         if fileManager.fileExists(atPath: directory.path, isDirectory: &isDirectory) {
@@ -49,12 +55,9 @@ enum GamdlTempDirectory {
 
         let probe = directory.appendingPathComponent(".mediadock-write-check-\(UUID().uuidString)")
         do {
-            try Data("MediaDock 9 write check".utf8).write(to: probe)
+            try Data("MediaDock 9 write check".utf8).write(to: probe, options: .withoutOverwriting)
             try fileManager.removeItem(at: probe)
         } catch {
-            if fileManager.fileExists(atPath: probe.path) {
-                try? fileManager.removeItem(at: probe)
-            }
             throw issue(
                 at: directory,
                 detail: "MediaDock could not create and remove a test file there: \(error.localizedDescription)"

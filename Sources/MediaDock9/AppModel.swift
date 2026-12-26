@@ -87,6 +87,7 @@ final class AppModel: ObservableObject {
     @Published var alertMessage: String?
 
     let runner = CommandRunner()
+    private let allowMachineProbes: Bool
     private let defaults: UserDefaults
     private var runnerObservation: AnyCancellable?
     private var activeAppObservation: AnyCancellable?
@@ -116,7 +117,8 @@ final class AppModel: ObservableObject {
         static let appleMusicFolder = "appleMusicFolder"
     }
 
-    init(defaults: UserDefaults = .standard) {
+    init(defaults: UserDefaults = .standard, allowMachineProbes: Bool = true) {
+        self.allowMachineProbes = allowMachineProbes
         self.defaults = defaults
         let downloads = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads").path
         sourceChoice = SourceChoice(rawValue: defaults.string(forKey: Keys.sourceChoice) ?? "") ?? .automatic
@@ -208,6 +210,7 @@ final class AppModel: ObservableObject {
     }
 
     func resolvedExecutablePath(for id: DependencyID) -> String? {
+        guard allowMachineProbes else { return nil }
         if let cached = dependency(id)?.path, FileManager.default.isExecutableFile(atPath: cached) {
             return cached
         }
@@ -223,6 +226,7 @@ final class AppModel: ObservableObject {
     }
 
     func refreshDependencies() {
+        guard allowMachineProbes else { return }
         refreshBrowserAccess()
         guard !isScanning else { return }
         isScanning = true
@@ -233,6 +237,7 @@ final class AppModel: ObservableObject {
     }
 
     func refreshBrowserAccess() {
+        guard allowMachineProbes else { return }
         let choice = browserChoice
         Task.detached(priority: .utility) {
             let state = BrowserCookieProbe.probe(browser: choice)
@@ -255,6 +260,9 @@ final class AppModel: ObservableObject {
             guard let source = effectiveSource else {
                 throw AppIssue.message("MediaDock 9 cannot identify this link. Choose YouTube, Spotify, or Apple Music explicitly.")
             }
+
+            try validateAccountOrigin(urlText, source: source)
+            guard allowMachineProbes else { throw AppIssue.message("Live commands are disabled in this isolated session.") }
 
             if source == .youtube && useYouTubeCookies {
                 let liveAccess = BrowserCookieProbe.probe(browser: browserChoice)
@@ -545,20 +553,34 @@ final class AppModel: ObservableObject {
             "Architecture: \(MacHardwareProfile.displayLabel)",
             "Preferred Homebrew: \(MacHardwareProfile.preferredHomebrewPrefix)",
             "macOS: \(ProcessInfo.processInfo.operatingSystemVersionString)",
-            "App bundle: \(Bundle.main.bundleURL.path)"
+            "App version: \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "development")"
         ]
         for id in DependencyID.allCases {
             if let status = dependency(id) {
-                lines.append("\(id.title): \(status.version ?? (status.isInstalled ? "installed" : "missing")) | \(status.path ?? "not found") | \(status.manager.rawValue)")
+                let version = status.version.flatMap { value in
+                    value.range(of: #"\b\d{1,4}(?:\.\d{1,4}){1,3}\b"#, options: .regularExpression).map { String(value[$0]) }
+                }
+                lines.append("\(id.title): \(version ?? (status.isInstalled ? "installed" : "missing")) | \(status.manager.rawValue)")
             } else {
                 lines.append("\(id.title): not scanned")
             }
         }
         let browserStatus = browserAccessState?.shortStatus ?? "not checked"
-        let profileNote = browserChoice.supportsNamedProfiles && !browserProfileDirectory.isEmpty ? " (profile: \(browserProfileDirectory))" : ""
+        let profileNote = browserChoice.supportsNamedProfiles && !browserProfileDirectory.isEmpty ? " (profile selected)" : ""
         lines.append("YouTube cookies: \(useYouTubeCookies ? "enabled (\(browserChoice.label)\(profileNote)) — \(browserStatus)" : "disabled")")
         lines.append("Apple cookies: \(appleCookiesPath.isEmpty ? "not selected" : "path selected; contents not inspected")")
         return lines.joined(separator: "\n")
+    }
+
+    // A manually selected service never grants permission to use account
+    // credentials on a different origin. Check before probing private storage.
+    private func validateAccountOrigin(_ text: String, source: MediaSource) throws {
+        guard source == .appleMusic || (source == .youtube && useYouTubeCookies) else { return }
+        guard let url = URL(string: text.trimmingCharacters(in: .whitespacesAndNewlines)),
+              url.scheme?.lowercased() == "https", url.user == nil, url.password == nil,
+              url.port == nil || url.port == 443, MediaSource.detect(from: url.absoluteString) == source else {
+            throw AppIssue.message("Account cookies can only be used with an https:// link for the selected service, without embedded credentials or a custom port.")
+        }
     }
 
     func makeDownloadCommand(requireInstalledTool: Bool) throws -> CommandSpec {
@@ -569,12 +591,13 @@ final class AppModel: ObservableObject {
         guard let source = effectiveSource else {
             throw AppIssue.message("MediaDock 9 cannot identify this link. Choose YouTube, Spotify, or Apple Music explicitly.")
         }
-        if parsed.scheme?.lowercased() != "https" && (source == .appleMusic || (source == .youtube && useYouTubeCookies)) {
-            throw AppIssue.message("Use an https:// link when account cookies are involved.")
-        }
+        try validateAccountOrigin(cleanURL, source: source)
 
         let executable: String
-        if let path = resolvedExecutablePath(for: source.toolID) {
+        if !requireInstalledTool {
+            // Rendering a command preview must never trigger permission or dependency probes.
+            executable = dependency(source.toolID)?.path ?? source.toolID.commandName
+        } else if let path = resolvedExecutablePath(for: source.toolID) {
             executable = path
             if dependency(source.toolID)?.path == nil {
                 refreshDependencies()
