@@ -58,10 +58,10 @@ if "RecoveryBanner" in root_view and "Made by Morad" in root_view and "BrowserCo
 else:
     fail("UI missing RecoveryBanner, BrowserCookieControls, or Made by Morad credit")
 
-if "parseExpectedSha256" in updates and "isAllowedUpdateURL" in updates and "guard let sumsURL = self.checksumsURL" in updates:
-    ok("Self-updater enforces fail-closed SHA256SUMS.txt & GitHub HTTPS check")
+if all(x in updates for x in ("parseExpectedSha256", "isAllowedUpdateURL", "DesktopRelease.apiRecord", "apiDigest", "storeVerifiedArchive", "quarantinePropertiesKey")):
+    ok("Verified archive handoff: release metadata, asset checksum, normal macOS quarantine")
 else:
-    fail("Self-updater fail-closed SHA256SUMS.txt or GitHub HTTPS check missing")
+    fail("Desktop release identity, checksum or quarantine handoff guard missing")
 
 if "parsePipxManagedPackages" in self_check and "chrome:Profile 4" in self_check:
     ok("SelfCheck regression tests cover pipx --short and Chrome profiles")

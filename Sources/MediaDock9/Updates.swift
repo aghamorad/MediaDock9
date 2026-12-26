@@ -3,455 +3,496 @@ import CryptoKit
 import Foundation
 import SwiftUI
 
-/// True 1-click in-app self-updater for MediaDock 9 (75-Year-Old Rule).
-///
-/// Quietly checks `aghamorad/MediaDock9/releases/latest` after launch. When a newer
-/// cut exists, clicking **Update & Install** downloads `MediaDock9-*-App.zip` right
-/// inside the app, verifies SHA-256 against `SHA256SUMS.txt` / `CHECKSUMS.txt`,
-/// unpacks via `ditto`, clears `com.apple.quarantine`, swaps the running `.app` via
-/// a detached helper script with automatic rollback (moving the previous copy to
-/// `~/.Trash`), and reopens MediaDock 9 automatically.
-@MainActor
-final class UpdateChecker: ObservableObject {
-    enum State: Equatable {
-        case idle, checking, current, stale, updating(String), unknown, failed(String)
+/// Stable release identity and checksum are fixed when the available update is shown.
+struct DesktopRelease: Equatable {
+  let version: String, name: String
+  let page: URL, asset: URL, manifest: URL
+  let apiDigest: String?
+  static let base = "https://github.com/aghamorad/MediaDock9/releases"
+
+  static func numbers(_ input: String) -> [Int]? {
+    let v = input.first == "v" ? String(input.dropFirst()) : input
+    let p = v.split(separator: ".", omittingEmptySubsequences: false)
+    guard p.count == 3,
+      p.allSatisfy({
+        !$0.isEmpty && $0.count <= 9 && ($0.count == 1 || $0.first != "0")
+          && $0.utf8.allSatisfy({ (48...57).contains($0) })
+      })
+    else { return nil }
+    return p.compactMap { Int($0) }
+  }
+  static func hash(_ text: String) -> Bool {
+    text.utf8.count == 64
+      && text.utf8.allSatisfy {
+        (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0)
+      }
+  }
+  static func forTag(_ tag: String, manifest: String = "SHA256SUMS.txt", apiDigest: String? = nil)
+    -> Self?
+  {
+    guard numbers(tag) != nil, ["SHA256SUMS.txt", "CHECKSUMS.txt"].contains(manifest) else {
+      return nil
     }
-
-    static let repository = "aghamorad/MediaDock9"
-    private static let api = URL(string: "https://api.github.com/repos/\(repository)/releases/latest")!
-    private static let fallback = URL(string: "https://github.com/\(repository)/releases/latest")!
-    private static let timeout: TimeInterval = 9
-
-    @Published private(set) var state: State = .idle
-    @Published private(set) var latest: String?
-    @Published private(set) var releaseURL: URL?
-    @Published private(set) var assetName: String?
-    @Published private(set) var downloadURL: URL?
-    @Published private(set) var checksumsURL: URL?
-
-    private var inFlight: Task<Void, Never>?
-
-    var version: String? {
-        guard let raw = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String else { return nil }
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
+    let v = tag.first == "v" ? String(tag.dropFirst()) : tag
+    let name = "MediaDock9-\(v)-App.zip"
+    let prefix = "\(base)/download/\(tag)/"
+    return Self(
+      version: v, name: name, page: URL(string: "\(base)/tag/\(tag)")!,
+      asset: URL(string: prefix + name)!, manifest: URL(string: prefix + manifest)!,
+      apiDigest: apiDigest)
+  }
+  static func apiRecord(_ data: Data) -> Self? {
+    guard let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+      let tag = j["tag_name"] as? String, let r = forTag(tag),
+      j["prerelease"] as? Bool == false, j["draft"] as? Bool == false,
+      j["html_url"] as? String == r.page.absoluteString,
+      let rows = j["assets"] as? [[String: Any]]
+    else { return nil }
+    let exact = rows.filter { $0["name"] as? String == r.name }
+    guard exact.count == 1, exact[0]["browser_download_url"] as? String == r.asset.absoluteString
+    else { return nil }
+    var digest: String?
+    if let field = exact[0]["digest"] as? String {
+      guard field.hasPrefix("sha256:"), hash(String(field.dropFirst(7))) else { return nil }
+      digest = String(field.dropFirst(7)).lowercased()
     }
-
-    var hasUpdate: Bool { state == .stale }
-
-    var isUpdating: Bool {
-        if case .updating = state { return true }
-        return false
+    for m in ["SHA256SUMS.txt", "CHECKSUMS.txt"] {
+      let entries = rows.filter { $0["name"] as? String == m }
+      guard !entries.isEmpty else { continue }
+      guard let checked = forTag(tag, manifest: m, apiDigest: digest), entries.count == 1,
+        entries[0]["browser_download_url"] as? String == checked.manifest.absoluteString
+      else { return nil }
+      return checked
     }
-
-    var stamp: String {
-        guard let version else { return "MEDIA UTILITY" }
-        if case .updating = state { return "UPDATING…" }
-        if let latest, hasUpdate { return "UPDATE v\(latest)" }
-        return "MEDIA UTILITY · v\(version)"
+    return nil
+  }
+  static func forPage(_ url: URL) -> Self? {
+    guard let r = forTag(url.lastPathComponent), url.absoluteString == r.page.absoluteString else {
+      return nil
     }
-
-    func check() {
-        guard inFlight == nil, !isUpdating else { return }
-        guard let version else {
-            state = .unknown
-            return
-        }
-
-        state = .checking
-
-        inFlight = Task { [weak self] in
-            guard let self else { return }
-            defer { inFlight = nil }
-            do {
-                var request = URLRequest(url: Self.api, timeoutInterval: Self.timeout)
-                request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-                request.setValue("MediaDock9/\(version)", forHTTPHeaderField: "User-Agent")
-                request.cachePolicy = .reloadIgnoringLocalCacheData
-
-                let (data, response) = try await URLSession.shared.data(for: request)
-                guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-                    throw URLError(.badServerResponse)
-                }
-                guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-                      let tag = object["tag_name"] as? String else {
-                    throw URLError(.cannotParseResponse)
-                }
-
-                let released = tag.hasPrefix("v") || tag.hasPrefix("V") ? String(tag.dropFirst()) : tag
-                latest = released
-                if let html = object["html_url"] as? String, let url = URL(string: html) {
-                    releaseURL = url
-                }
-
-                var foundApp: (String, URL)?
-                var foundSums: URL?
-                if let assets = object["assets"] as? [[String: Any]] {
-                    for asset in assets {
-                        let name = (asset["name"] as? String) ?? ""
-                        guard let dl = (asset["browser_download_url"] as? String).flatMap(URL.init(string:)) else { continue }
-                        let low = name.lowercased()
-                        if low == "sha256sums.txt" || low == "checksums.txt" {
-                            foundSums = dl
-                        } else if low.hasSuffix(".zip") && !low.contains("source") && (low.contains("app") || low.contains("mediadock")) {
-                            foundApp = (name, dl)
-                        }
-                    }
-                }
-                assetName = foundApp?.0
-                downloadURL = foundApp?.1
-                checksumsURL = foundSums
-                state = Self.isNewer(released, than: version) ? .stale : .current
-            } catch {
-                if let fallbackState = await checkViaRedirect(version: version) {
-                    state = fallbackState
-                } else {
-                    state = .unknown
-                }
-            }
-        }
-    }
-
-    /// Zero-API-quota fallback when `api.github.com` returns 403/429.
-    private func checkViaRedirect(version: String) async -> State? {
-        var headReq = URLRequest(url: Self.fallback, timeoutInterval: Self.timeout)
-        headReq.httpMethod = "HEAD"
-        headReq.setValue("MediaDock9/\(version)", forHTTPHeaderField: "User-Agent")
-        guard let (_, response) = try? await URLSession.shared.data(for: headReq),
-              let http = response as? HTTPURLResponse,
-              (200...399).contains(http.statusCode),
-              let finalURL = http.url else { return nil }
-        let comps = finalURL.pathComponents
-        guard let idx = comps.firstIndex(of: "tag"), idx + 1 < comps.count else { return nil }
-        let tag = comps[idx + 1]
-        let released = tag.hasPrefix("v") || tag.hasPrefix("V") ? String(tag.dropFirst()) : tag
-        guard !released.isEmpty else { return nil }
-        latest = released
-        releaseURL = finalURL
-        guard Self.isNewer(released, than: version) else { return .current }
-        guard let sumsURL = URL(string: "https://github.com/\(Self.repository)/releases/download/\(tag)/SHA256SUMS.txt"),
-              let (sumsData, sumsResp) = try? await URLSession.shared.data(from: sumsURL),
-              let sHttp = sumsResp as? HTTPURLResponse, (200..<300).contains(sHttp.statusCode),
-              let sumsText = String(data: sumsData, encoding: .utf8) else { return nil }
-        for raw in sumsText.replacingOccurrences(of: "\r\n", with: "\n").split(separator: "\n") {
-            let parts = raw.split(whereSeparator: { $0 == " " || $0 == "\t" })
-            guard parts.count >= 2 else { continue }
-            let name = String(parts.last!).trimmingCharacters(in: CharacterSet(charactersIn: "*"))
-            let low = name.lowercased()
-            if low.hasSuffix(".zip") && !low.contains("source") && (low.contains("app") || low.contains("mediadock")),
-               let dl = URL(string: "https://github.com/\(Self.repository)/releases/download/\(tag)/\(name)") {
-                assetName = name
-                downloadURL = dl
-                checksumsURL = sumsURL
-                return .stale
-            }
-        }
-        return nil
-    }
-
-    nonisolated static func isAllowedUpdateURL(_ url: URL) -> Bool {
-        guard url.scheme?.lowercased() == "https",
-              let host = url.host?.lowercased() else { return false }
-        return host == "github.com"
-            || host == "objects.githubusercontent.com"
-            || host == "release-assets.githubusercontent.com"
-    }
-
-    func installUpdate() {
-        guard !isUpdating else { return }
-        guard let latest, let downloadURL, let assetName else {
-            openRelease()
-            return
-        }
-        guard Self.isAllowedUpdateURL(downloadURL) else {
-            state = .failed("The update download link is not from an official GitHub HTTPS host; update aborted.")
-            return
-        }
-        guard let sumsURL = self.checksumsURL, Self.isAllowedUpdateURL(sumsURL) else {
-            state = .failed("This release is missing SHA256SUMS.txt; refusing to install an unverified update.")
-            return
-        }
-        let targetApp = Bundle.main.bundleURL.path.hasSuffix(".app")
-            ? Bundle.main.bundleURL.standardizedFileURL
-            : URL(fileURLWithPath: "/Applications/MediaDock 9.app")
-        let parentDir = targetApp.deletingLastPathComponent()
-        guard FileManager.default.isWritableFile(atPath: parentDir.path) else {
-            state = .failed("Move MediaDock 9.app into Applications first to update automatically.")
-            return
-        }
-
-        state = .updating("Downloading MediaDock 9 v\(latest)…")
-        Task { [weak self] in
-            guard let self else { return }
-            let stageDir = FileManager.default.temporaryDirectory
-                .appendingPathComponent("MediaDock9-Update-\(UUID().uuidString)", isDirectory: true)
-            do {
-                try FileManager.default.createDirectory(at: stageDir, withIntermediateDirectories: true)
-                let zipURL = stageDir.appendingPathComponent(assetName)
-                let extractDir = stageDir.appendingPathComponent("extracted", isDirectory: true)
-                try FileManager.default.createDirectory(at: extractDir, withIntermediateDirectories: true)
-
-                var dlReq = URLRequest(url: downloadURL, timeoutInterval: 240)
-                dlReq.setValue("MediaDock9/\(self.version ?? "0")", forHTTPHeaderField: "User-Agent")
-                let (tmpZip, dlResp) = try await URLSession.shared.download(for: dlReq)
-                guard let http = dlResp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-                    self.state = .failed("Could not download the update right now.")
-                    return
-                }
-                try FileManager.default.moveItem(at: tmpZip, to: zipURL)
-
-                self.state = .updating("Verifying download integrity (SHA-256)…")
-                guard let (sumData, sumResp) = try? await URLSession.shared.data(from: sumsURL),
-                      let sumHTTP = sumResp as? HTTPURLResponse, (200..<300).contains(sumHTTP.statusCode),
-                      let sumText = String(data: sumData, encoding: .utf8),
-                      let expected = Self.parseExpectedSha256(sumText, assetName: assetName) else {
-                    try? FileManager.default.removeItem(at: stageDir)
-                    self.state = .failed("Could not verify SHA-256 checksum; update aborted safely.")
-                    return
-                }
-                let actual = try Self.sha256Hex(of: zipURL)
-                guard actual.lowercased() == expected.lowercased() else {
-                    try? FileManager.default.removeItem(at: stageDir)
-                    self.state = .failed("Update failed SHA-256 verification and was discarded.")
-                    return
-                }
-
-                self.state = .updating("Unpacking MediaDock 9 v\(latest)…")
-                let unzip = Process()
-                unzip.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
-                unzip.arguments = ["-x", "-k", zipURL.path, extractDir.path]
-                try unzip.run()
-                unzip.waitUntilExit()
-
-                let entries = (try? FileManager.default.contentsOfDirectory(at: extractDir, includingPropertiesForKeys: nil)) ?? []
-                guard unzip.terminationStatus == 0,
-                      let newApp = entries.first(where: { $0.pathExtension == "app" }),
-                      FileManager.default.isExecutableFile(atPath: newApp.appendingPathComponent("Contents/MacOS/MediaDock9").path) else {
-                    self.state = .failed("Downloaded archive did not contain a valid MediaDock 9.app.")
-                    return
-                }
-
-                let xattr = Process()
-                xattr.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
-                xattr.arguments = ["-dr", "com.apple.quarantine", newApp.path]
-                try? xattr.run()
-                xattr.waitUntilExit()
-
-                let pid = ProcessInfo.processInfo.processIdentifier
-                let backupApp = parentDir.appendingPathComponent(".MediaDock9-backup-\(UUID().uuidString).app")
-                let scriptURL = stageDir.appendingPathComponent("apply-update.sh")
-                let script = """
-                #!/bin/sh
-                PID=\(pid)
-                TARGET=\(Self.shellQuote(targetApp.path))
-                BACKUP=\(Self.shellQuote(backupApp.path))
-                NEWAPP=\(Self.shellQuote(newApp.path))
-                STAGE=\(Self.shellQuote(stageDir.path))
-                i=0
-                while kill -0 "$PID" 2>/dev/null && [ $i -lt 30 ]; do
-                  sleep 0.3
-                  i=$((i+1))
-                done
-                if [ -e "$TARGET" ]; then
-                  mv "$TARGET" "$BACKUP" || exit 1
-                fi
-                if mv "$NEWAPP" "$TARGET"; then
-                  if [ -e "$BACKUP" ]; then
-                    mv "$BACKUP" "$HOME/.Trash/MediaDock9-replaced-$(date +%s).app" 2>/dev/null || true
-                  fi
-                  open "$TARGET"
-                else
-                  if [ -e "$BACKUP" ]; then mv "$BACKUP" "$TARGET"; fi
-                fi
-                rm -rf "$STAGE"
-                """
-                try script.write(to: scriptURL, atomically: true, encoding: .utf8)
-                try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
-
-                self.state = .updating("Installing v\(latest) and reopening…")
-                let launcher = Process()
-                launcher.executableURL = URL(fileURLWithPath: "/bin/sh")
-                launcher.arguments = [scriptURL.path]
-                launcher.standardInput = FileHandle.nullDevice
-                launcher.standardOutput = FileHandle.nullDevice
-                launcher.standardError = FileHandle.nullDevice
-                try launcher.run()
-
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                    NSApp.terminate(nil)
-                }
-            } catch {
-                try? FileManager.default.removeItem(at: stageDir)
-                self.state = .failed("Update failed: \(error.localizedDescription)")
-            }
-        }
-    }
-
-    func openRelease() {
-        NSWorkspace.shared.open(releaseURL ?? Self.fallback)
-    }
-
-    static func isNewer(_ candidate: String, than current: String) -> Bool {
-        let a = parts(candidate), b = parts(current)
-        for index in 0..<max(a.count, b.count) {
-            let x = index < a.count ? a[index] : 0
-            let y = index < b.count ? b[index] : 0
-            if x != y { return x > y }
-        }
-        return false
-    }
-
-    static func parseExpectedSha256(_ text: String, assetName: String) -> String? {
-        for raw in text.replacingOccurrences(of: "\r\n", with: "\n").split(separator: "\n") {
-            let parts = raw.split(whereSeparator: { $0 == " " || $0 == "\t" })
-            guard parts.count >= 2 else { continue }
-            let hash = String(parts[0]).lowercased()
-            let file = String(parts.last!).trimmingCharacters(in: CharacterSet(charactersIn: "*"))
-            let base = URL(fileURLWithPath: file).lastPathComponent
-            if (file.caseInsensitiveCompare(assetName) == .orderedSame || base.caseInsensitiveCompare(assetName) == .orderedSame),
-               hash.count == 64 {
-                return hash
-            }
-        }
-        return nil
-    }
-
-    private static func sha256Hex(of url: URL) throws -> String {
-        let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
-        var hasher = SHA256()
-        while autoreleasepool(invoking: {
-            let chunk = handle.readData(ofLength: 1024 * 1024)
-            if chunk.isEmpty { return false }
-            hasher.update(data: chunk)
-            return true
-        }) {}
-        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
-    }
-
-    private static func shellQuote(_ path: String) -> String {
-        "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
-    }
-
-    private static func parts(_ value: String) -> [Int] {
-        let bare = value.hasPrefix("v") || value.hasPrefix("V") ? String(value.dropFirst()) : value
-        return bare.split(separator: ".").map { Int($0.prefix(while: \.isNumber)) ?? 0 }
-    }
+    return r
+  }
 }
 
+private final class ReleaseRedirectPolicy: NSObject, URLSessionTaskDelegate {
+  static func allowed(_ u: URL) -> Bool {
+    guard u.scheme == "https", u.user == nil, u.password == nil, u.port == nil,
+      let host = u.host?.lowercased()
+    else { return false }
+    return [
+      "api.github.com", "github.com", "release-assets.githubusercontent.com",
+      "objects.githubusercontent.com",
+    ].contains(host)
+  }
+  func urlSession(
+    _ session: URLSession, task: URLSessionTask,
+    willPerformHTTPRedirection response: HTTPURLResponse, newRequest: URLRequest,
+    completionHandler: @escaping (URLRequest?) -> Void
+  ) {
+    completionHandler(newRequest.url.map(Self.allowed) == true ? newRequest : nil)
+  }
+}
+
+@MainActor
+final class UpdateChecker: ObservableObject {
+  enum State: Equatable {
+    case idle, checking, current, ahead, stale
+    case updating(String)
+    case ready(URL)
+    case unknown
+    case failed(String)
+  }
+  private static let api = URL(
+    string: "https://api.github.com/repos/aghamorad/MediaDock9/releases/latest")!
+  private static let fallback = URL(string: DesktopRelease.base + "/latest")!
+  private static let session: URLSession = {
+    let c = URLSessionConfiguration.ephemeral
+    c.httpShouldSetCookies = false
+    c.httpCookieStorage = nil
+    c.urlCredentialStorage = nil
+    c.requestCachePolicy = .reloadIgnoringLocalCacheData
+    return URLSession(configuration: c, delegate: ReleaseRedirectPolicy(), delegateQueue: nil)
+  }()
+  @Published private(set) var state: State = .idle
+  @Published private(set) var latest: String?
+  private var reviewed: (DesktopRelease, String)?
+  private var inFlight: Task<Void, Never>?
+  var version: String? {
+    Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+  }
+  var hasUpdate: Bool { state == .stale }
+  var isUpdating: Bool {
+    if case .updating = state { return true }
+    return false
+  }
+  var stamp: String {
+    if isUpdating { return "VERIFYING…" }
+    if case .ready = state { return "UPDATE DOWNLOADED" }
+    if hasUpdate, let latest { return "UPDATE v\(latest)" }
+    return version.map { "MEDIA UTILITY · v\($0)" } ?? "MEDIA UTILITY"
+  }
+  nonisolated static func isAllowedUpdateURL(_ url: URL) -> Bool {
+    ReleaseRedirectPolicy.allowed(url)
+  }
+  nonisolated static func isNewer(_ candidate: String, than current: String) -> Bool {
+    guard let a = DesktopRelease.numbers(candidate), let b = DesktopRelease.numbers(current) else {
+      return false
+    }
+    return b.lexicographicallyPrecedes(a)
+  }
+  nonisolated static func parseExpectedSha256(_ text: String, assetName: String) -> String? {
+    var match: String?
+    for line in text.components(separatedBy: .newlines) {
+      let p = line.split(maxSplits: 1, whereSeparator: { $0 == " " || $0 == "\t" })
+      guard p.count == 2 else { continue }
+      var file = p[1].drop(while: { $0 == " " || $0 == "\t" })
+      if file.first == "*" { file = file.dropFirst() }
+      guard file == assetName else { continue }
+      let value = String(p[0])
+      guard match == nil, DesktopRelease.hash(value) else { return nil }
+      match = value.lowercased()
+    }
+    return match
+  }
+  private func small(_ u: URL, method: String = "GET") async throws -> (Data, HTTPURLResponse) {
+    var q = URLRequest(url: u, timeoutInterval: 10)
+    q.httpMethod = method
+    if u == Self.api { q.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept") }
+    q.setValue("MediaDock9/\(version ?? "unknown")", forHTTPHeaderField: "User-Agent")
+    let (bytes, response) = try await Self.session.bytes(for: q)
+    guard let h = response as? HTTPURLResponse, h.url.map(Self.isAllowedUpdateURL) == true else {
+      throw URLError(.badServerResponse)
+    }
+    var data = Data()
+    for try await b in bytes {
+      guard data.count < 524288 else { throw URLError(.dataLengthExceedsMaximum) }
+      data.append(b)
+    }
+    return (data, h)
+  }
+  func recheck() {
+    if case .ready = state {
+      state = .idle
+      check()
+    }
+  }
+  func check() {
+    guard !isUpdating, inFlight == nil else { return }
+    if case .ready = state { return }
+    reviewed = nil
+    latest = nil
+    guard let version, DesktopRelease.numbers(version) != nil else {
+      state = .unknown
+      return
+    }
+    state = .checking
+    inFlight = Task {
+      defer { inFlight = nil }
+      do {
+        let (data, response) = try await small(Self.api)
+        let release: DesktopRelease?
+        switch response.statusCode {
+        case 200: release = DesktopRelease.apiRecord(data)
+        case 403, 429:
+          let (_, head) = try await small(Self.fallback, method: "HEAD")
+          release = head.statusCode == 200 ? head.url.flatMap(DesktopRelease.forPage) : nil
+        default: release = nil
+        }
+        guard let r = release else {
+          state = .unknown
+          return
+        }
+        latest = r.version
+        if DesktopRelease.numbers(version) == DesktopRelease.numbers(r.version) {
+          state = .current
+          return
+        }
+        guard Self.isNewer(r.version, than: version) else {
+          state = .ahead
+          return
+        }
+        let (contents, manifestResponse) = try await small(r.manifest)
+        guard manifestResponse.statusCode == 200,
+          let text = String(data: contents, encoding: .utf8),
+          let hash = Self.parseExpectedSha256(text, assetName: r.name),
+          r.apiDigest == nil || r.apiDigest == hash
+        else {
+          state = .failed(
+            "The release has no matching verified checksum. Your copy has not changed.")
+          return
+        }
+        reviewed = (r, hash)
+        state = .stale
+      } catch { state = .unknown }
+    }
+  }
+
+  /// The public build is ad-hoc signed. The release checksum establishes bytes,
+  /// not publisher identity. Never remove quarantine or replace the running app.
+  func installUpdate() {
+    guard state == .stale, let (r, expected) = reviewed, let version,
+      Self.isNewer(r.version, than: version)
+    else { return }
+    state = .updating("Downloading v\(r.version)…")
+    Task {
+      do {
+        var q = URLRequest(url: r.asset, timeoutInterval: 240)
+        q.setValue("MediaDock9/\(version)", forHTTPHeaderField: "User-Agent")
+        let (temp, response) = try await Self.session.download(for: q)
+        guard let h = response as? HTTPURLResponse, h.statusCode == 200,
+          h.url.map(Self.isAllowedUpdateURL) == true
+        else { throw URLError(.badServerResponse) }
+        state = .updating("Verifying the archive…")
+        guard
+          let destination = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)
+            .first
+        else { throw URLError(.fileDoesNotExist) }
+        let file = try await Task.detached(priority: .utility) {
+          try Self.storeVerifiedArchive(temp, release: r, expected: expected, in: destination)
+        }.value
+        state = .ready(file)
+      } catch {
+        state = .failed(
+          "Update could not be saved: \(error.localizedDescription) Your installed app has not changed."
+        )
+      }
+    }
+  }
+  nonisolated static func storeVerifiedArchive(
+    _ source: URL, release: DesktopRelease, expected: String, in dir: URL
+  ) throws -> URL {
+    let folder = dir.appendingPathComponent(
+      "MediaDock 9 Update " + UUID().uuidString, isDirectory: true)
+    try FileManager.default.createDirectory(
+      at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+    let target = folder.appendingPathComponent(release.name)
+    let staged = folder.appendingPathComponent(".verifying")
+    var saved = false
+    defer {
+      // Only our staging file. Never recursively remove a folder a user may have added to.
+      if !saved {
+        _ = unlink(staged.path)
+        _ = rmdir(folder.path)
+      }
+    }
+    let input = try FileHandle(forReadingFrom: source)
+    defer { try? input.close() }
+    guard
+      FileManager.default.createFile(
+        atPath: staged.path, contents: nil, attributes: [.posixPermissions: 0o600])
+    else { throw URLError(.cannotCreateFile) }
+    let output = try FileHandle(forWritingTo: staged)
+    defer { try? output.close() }
+    var hash = SHA256()
+    var count = 0
+    while let block = try input.read(upToCount: 1_048_576), !block.isEmpty {
+      count += block.count
+      guard count <= 268_435_456 else { throw URLError(.dataLengthExceedsMaximum) }
+      try output.write(contentsOf: block)
+      hash.update(data: block)
+    }
+    try output.synchronize()
+    guard count > 0, hash.finalize().map({ String(format: "%02x", $0) }).joined() == expected else {
+      throw URLError(.cannotDecodeRawData)
+    }
+    // A release checksum alone does not establish that the package even contains the app.
+    func inspect(_ args: [String], limit: Int) throws -> Data {
+      let reader = Process()
+      let p = Pipe()
+      reader.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
+      reader.arguments = args
+      reader.standardOutput = p
+      reader.standardError = FileHandle.nullDevice
+      try reader.run()
+      defer { p.fileHandleForReading.closeFile() }
+      var bytes = Data()
+      while let block = try p.fileHandleForReading.read(upToCount: 16384), !block.isEmpty {
+        guard bytes.count + block.count <= limit else {
+          if reader.isRunning { reader.terminate() }
+          p.fileHandleForReading.closeFile()
+          reader.waitUntilExit()
+          throw URLError(.cannotDecodeContentData)
+        }
+        bytes.append(block)
+      }
+      reader.waitUntilExit()
+      guard reader.terminationStatus == 0 else { throw URLError(.cannotDecodeContentData) }
+      return bytes
+    }
+    let members = try inspect(["-Z1", staged.path], limit: 262144)
+    guard
+      let names = String(data: members, encoding: .utf8)?.split(separator: "\n").map(String.init),
+      names.count == Set(names).count,
+      names.allSatisfy({
+        ($0.hasPrefix("MediaDock 9.app/") || $0.hasPrefix("__MACOSX/"))
+          && !$0.split(separator: "/").contains("..")
+      }),
+      names.contains("MediaDock 9.app/Contents/Info.plist"),
+      names.contains("MediaDock 9.app/Contents/MacOS/MediaDock9")
+    else { throw URLError(.cannotDecodeContentData) }
+    let bytes = try inspect(
+      ["-p", staged.path, "MediaDock 9.app/Contents/Info.plist"], limit: 65536)
+    guard
+      let info = (try? PropertyListSerialization.propertyList(from: bytes, format: nil))
+        as? [String: Any],
+      info["CFBundleIdentifier"] as? String == "com.morad.mediadock9",
+      info["CFBundleExecutable"] as? String == "MediaDock9",
+      info["CFBundleShortVersionString"] as? String == release.version
+    else { throw URLError(.cannotDecodeContentData) }
+    var stagedURL = staged
+    // Explicitly preserve normal Finder/Gatekeeper checks for the handoff.
+    var values = URLResourceValues()
+    values.quarantineProperties = [
+      kLSQuarantineAgentNameKey as String: "MediaDock 9",
+      kLSQuarantineTypeKey as String: kLSQuarantineTypeOtherDownload as String,
+      kLSQuarantineDataURLKey as String: release.asset,
+    ]
+    try stagedURL.setResourceValues(values)
+    guard
+      (try stagedURL.resourceValues(forKeys: [.quarantinePropertiesKey])).quarantineProperties
+        != nil
+    else { throw URLError(.cannotCreateFile) }
+    try FileManager.default.moveItem(at: staged, to: target)
+    saved = true
+    return target
+  }
+}
 // MARK: - The stamp
 
 struct UpdateStamp: View {
-    @EnvironmentObject private var updates: UpdateChecker
-    @State private var showsCard = false
-    @State private var showsAlert = false
-    @State private var promptedVersion = ""
+  @EnvironmentObject private var updates: UpdateChecker
+  @State private var showsCard = false
+  @State private var showsAlert = false
+  @State private var promptedVersion = ""
 
-    var body: some View {
-        Button { showsCard = true } label: {
-            HStack(spacing: 6) {
-                if updates.hasUpdate || updates.isUpdating {
-                    StatusLight(color: RetroPalette.amber)
-                }
-                Text(updates.stamp)
-                    .font(.system(size: 9, weight: (updates.hasUpdate || updates.isUpdating) ? .bold : .medium, design: .monospaced))
-                    .foregroundStyle((updates.hasUpdate || updates.isUpdating) ? RetroPalette.amber : RetroPalette.ink.opacity(0.72))
-                Spacer(minLength: 0)
-            }
-            .contentShape(Rectangle())
+  var body: some View {
+    Button {
+      showsCard = true
+    } label: {
+      HStack(spacing: 6) {
+        if updates.hasUpdate || updates.isUpdating {
+          StatusLight(color: RetroPalette.amber)
         }
-        .buttonStyle(.plain)
-        .help(updates.hasUpdate
-              ? "A newer MediaDock 9 is ready. Click to update and install automatically."
-              : "Which version this is, and whether a newer one is ready.")
-        .sheet(isPresented: $showsCard) {
-            UpdateCard()
-                .environmentObject(updates)
-        }
-        .onChange(of: updates.state) { _, newState in
-            if newState == .stale, let ver = updates.latest, promptedVersion != ver {
-                promptedVersion = ver
-                showsAlert = true
-            }
-        }
-        .alert("MediaDock 9 v\(updates.latest ?? "") is Ready", isPresented: $showsAlert) {
-            Button("Update & Install") {
-                showsAlert = false
-                updates.installUpdate()
-            }
-            Button("Later", role: .cancel) {
-                showsAlert = false
-            }
-        } message: {
-            Text("A newer version of MediaDock 9 is ready (you are on v\(updates.version ?? "unknown")). Press Update & Install to download, verify, and reopen automatically — no GitHub needed.")
-        }
+        Text(updates.stamp)
+          .font(
+            .system(
+              size: 9, weight: (updates.hasUpdate || updates.isUpdating) ? .bold : .medium,
+              design: .monospaced)
+          )
+          .foregroundStyle(
+            (updates.hasUpdate || updates.isUpdating)
+              ? RetroPalette.amber : RetroPalette.ink.opacity(0.72))
+        Spacer(minLength: 0)
+      }
+      .contentShape(Rectangle())
     }
+    .buttonStyle(.plain)
+    .help(
+      updates.hasUpdate
+        ? "A newer MediaDock 9 is ready. Click to download a verified update."
+        : "Which version this is, and whether a newer one is ready."
+    )
+    .sheet(isPresented: $showsCard) {
+      UpdateCard()
+        .environmentObject(updates)
+    }
+    .onChange(of: updates.state) { _, newState in
+      if newState == .stale, let ver = updates.latest, promptedVersion != ver {
+        promptedVersion = ver
+        showsAlert = true
+      }
+    }
+    .alert("MediaDock 9 v\(updates.latest ?? "") is Ready", isPresented: $showsAlert) {
+      Button("Download verified update") {
+        showsAlert = false
+        updates.installUpdate()
+      }
+      Button("Later", role: .cancel) {
+        showsAlert = false
+      }
+    } message: {
+      Text(
+        "A newer version of MediaDock 9 is ready (you are on v\(updates.version ?? "unknown")). Download the verified archive. Your installed copy stays unchanged until you replace it yourself."
+      )
+    }
+  }
 }
 
 // MARK: - The card
 
 struct UpdateCard: View {
-    @EnvironmentObject private var updates: UpdateChecker
-    @Environment(\.dismiss) private var dismiss
+  @EnvironmentObject private var updates: UpdateChecker
+  @Environment(\.dismiss) private var dismiss
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("UPDATES")
-                .font(.retro(10, weight: .bold))
-                .tracking(0.8)
+  var body: some View {
+    VStack(alignment: .leading, spacing: 14) {
+      Text("UPDATES")
+        .font(.retro(10, weight: .bold))
+        .tracking(0.8)
 
-            HStack(alignment: .firstTextBaseline, spacing: 12) {
-                Text("Version")
-                    .font(.retro(12, weight: .semibold))
-                    .frame(width: 122, alignment: .trailing)
-                Text(updates.version.map { "v\($0)" } ?? "unknown")
-                    .font(.system(size: 12, design: .monospaced))
-                Spacer(minLength: 0)
-            }
+      HStack(alignment: .firstTextBaseline, spacing: 12) {
+        Text("Version")
+          .font(.retro(12, weight: .semibold))
+          .frame(width: 122, alignment: .trailing)
+        Text(updates.version.map { "v\($0)" } ?? "unknown")
+          .font(.system(size: 12, design: .monospaced))
+        Spacer(minLength: 0)
+      }
 
-            Text(statusSentence)
-                .font(.retro(12))
-                .fixedSize(horizontal: false, vertical: true)
-                .foregroundStyle(updates.hasUpdate || updates.isUpdating ? RetroPalette.amber : RetroPalette.ink)
+      Text(statusSentence)
+        .font(.retro(12))
+        .fixedSize(horizontal: false, vertical: true)
+        .foregroundStyle(
+          updates.hasUpdate || updates.isUpdating ? RetroPalette.amber : RetroPalette.ink)
 
-            HStack(spacing: 10) {
-                if updates.hasUpdate {
-                    Button("Update & Install v\(updates.latest ?? "")") { updates.installUpdate() }
-                        .buttonStyle(RetroButtonStyle(prominent: true))
-                } else if updates.isUpdating {
-                    ProgressView().controlSize(.small)
-                } else {
-                    Button(updates.state == .checking ? "Checking…" : "Check for updates") { updates.check() }
-                        .buttonStyle(RetroButtonStyle())
-                        .disabled(updates.state == .checking)
-                }
-                Spacer()
-                Button("Close") { dismiss() }
-                    .buttonStyle(RetroButtonStyle())
-                    .keyboardShortcut(.cancelAction)
-            }
+      HStack(spacing: 10) {
+        if updates.hasUpdate {
+          Button("Download verified v\(updates.latest ?? "")") { updates.installUpdate() }
+            .buttonStyle(RetroButtonStyle(prominent: true))
+        } else if case .ready(let file) = updates.state {
+          Button("Show download in Finder") {
+            NSWorkspace.shared.activateFileViewerSelecting([file])
+          }.buttonStyle(RetroButtonStyle(prominent: true))
+          Button("Check again") { updates.recheck() }.buttonStyle(RetroButtonStyle())
+        } else if updates.isUpdating {
+          ProgressView().controlSize(.small)
+        } else {
+          Button(updates.state == .checking ? "Checking…" : "Check for updates") { updates.check() }
+            .buttonStyle(RetroButtonStyle())
+            .disabled(updates.state == .checking)
         }
-        .padding(18)
-        .frame(width: 520)
-        .background(RetroPalette.paper)
+        Spacer()
+        Button("Close") { dismiss() }
+          .buttonStyle(RetroButtonStyle())
+          .keyboardShortcut(.cancelAction)
+      }
     }
+    .padding(18)
+    .frame(width: 520)
+    .background(RetroPalette.paper)
+  }
 
-    private var statusSentence: String {
-        switch updates.state {
-        case .idle:
-            return "MediaDock 9 checks automatically on launch and updates itself right inside the app."
-        case .checking:
-            return "Checking for updates…"
-        case .current:
-            return "You already have the newest version of MediaDock 9 (v\(updates.version ?? ""))."
-        case .stale:
-            return "MediaDock 9 v\(updates.latest ?? "") is ready (you are on v\(updates.version ?? "unknown")). Press Update & Install to download, verify, and reopen automatically."
-        case .updating(let detail):
-            return detail
-        case .failed(let reason):
-            return reason
-        case .unknown:
-            return "Could not reach GitHub right now. MediaDock 9 keeps working normally offline."
-        }
+  private var statusSentence: String {
+    switch updates.state {
+    case .idle:
+      return "MediaDock 9 checks for stable releases and can save a verified archive to Downloads."
+    case .checking:
+      return "Checking for updates…"
+    case .ahead: return "Your build is newer than the latest stable release."
+    case .ready(let file):
+      return
+        "Verified download: \(file.lastPathComponent). Show it in Finder, quit MediaDock 9, then replace the app when ready."
+    case .current:
+      return "You already have the newest version of MediaDock 9 (v\(updates.version ?? ""))."
+    case .stale:
+      return
+        "MediaDock 9 v\(updates.latest ?? "") is ready (you are on v\(updates.version ?? "unknown")). Download its verified archive. Your installed copy will not be replaced."
+    case .updating(let detail):
+      return detail
+    case .failed(let reason):
+      return reason
+    case .unknown:
+      return "Could not reach GitHub right now. MediaDock 9 keeps working normally offline."
     }
+  }
 }
