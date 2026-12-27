@@ -285,6 +285,7 @@ final class CommandRunner: ObservableObject {
     private var process: Process?
     private var outputBuffer = Data()
     private var discardedLine = false
+    private var consoleBatch: [LogEntry]?
     private var cancelled = false
 
     func run(_ commands: [CommandSpec]) {
@@ -379,6 +380,14 @@ final class CommandRunner: ObservableObject {
     }
 
     private func consume(_ data: Data) {
+        // Publish the completed, already bounded transport chunk as one coherent
+        // console snapshot. Keep the existing retained-history limits and order.
+        consoleBatch = []
+        defer {
+            let completed = consoleBatch ?? []
+            consoleBatch = nil
+            publishConsole(completed)
+        }
         for byte in data {
             if byte == 10 || byte == 13 { endLine(); continue }
             if discardedLine { continue }
@@ -445,11 +454,20 @@ final class CommandRunner: ObservableObject {
     }
 
     private func append(_ text: String, kind: LogKind) {
-        let text = Self.privateDisplay(text)
-        entries.append(LogEntry(date: Date(), text: text, kind: kind))
-        lastRunLines.append(text)
-        if entries.count > 5_000 { entries.removeFirst(entries.count - 5_000) }
-        if lastRunLines.count > 2_000 { lastRunLines.removeFirst(lastRunLines.count - 2_000) }
+        let entry = LogEntry(date: Date(), text: Self.privateDisplay(text), kind: kind)
+        if consoleBatch != nil { consoleBatch?.append(entry) }
+        else { publishConsole([entry]) }
+    }
+
+    private func publishConsole(_ completed: [LogEntry]) {
+        guard !completed.isEmpty else { return }
+        // Trim before publication; observers never receive a transient oversized
+        // snapshot. Diagnostics and displayed entries keep their exact previous
+        // last-N semantics, including timestamps and redacted line content.
+        let visible = Array((entries + completed).suffix(5_000))
+        let diagnostic = Array((lastRunLines + completed.map(\.text)).suffix(2_000))
+        entries = visible
+        lastRunLines = diagnostic
     }
 
     private func stripANSI(_ value: String) -> String {
