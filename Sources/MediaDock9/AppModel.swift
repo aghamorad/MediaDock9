@@ -142,7 +142,9 @@ final class AppModel: ObservableObject {
         spotifyFolder = defaults.string(forKey: Keys.spotifyFolder) ?? "\(downloads)/Spotify"
         appleMusicFolder = defaults.string(forKey: Keys.appleMusicFolder) ?? "\(downloads)/AppleMusic"
 
-        runnerObservation = runner.objectWillChange.sink { [weak self] _ in
+        // The outer shell only depends on busy/idle. The console observes its own
+        // runner directly; individual lines must not invalidate unrelated panes.
+        runnerObservation = runner.$isRunning.removeDuplicates().dropFirst().sink { [weak self] _ in
             self?.objectWillChange.send()
         }
         runner.onBatchFinished = { [weak self] success in

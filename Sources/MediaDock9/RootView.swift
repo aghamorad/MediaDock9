@@ -26,7 +26,7 @@ struct RootView: View {
                     RecoveryBanner(diagnosis: diagnosis)
                 }
                 Rectangle().fill(RetroPalette.darkEdge).frame(height: 1)
-                ActivityConsole()
+                ActivityConsole(runner: model.runner)
                     .frame(height: 224)
             }
         }
@@ -284,35 +284,36 @@ private struct TitleBar: View {
 
 private struct ActivityConsole: View {
     @EnvironmentObject private var model: AppModel
+    @ObservedObject var runner: CommandRunner
 
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 StatusLight(color: lightColor)
-                Text(model.runner.currentItem)
+                Text(runner.currentItem)
                     .font(.system(size: 10, weight: .semibold, design: .monospaced))
                     .lineLimit(1)
                 Spacer()
-                if model.runner.isRunning {
-                    Button("Stop") { model.runner.stop() }
+                if runner.isRunning {
+                    Button("Stop") { runner.stop() }
                         .buttonStyle(RetroButtonStyle())
                 }
-                Button("Copy command") { model.copy(model.runner.activeCommand) }
+                Button("Copy command") { model.copy(runner.activeCommand) }
                     .buttonStyle(RetroButtonStyle())
                 Button("Export log") { model.exportLog() }
                     .buttonStyle(RetroButtonStyle())
                 Button("Clear") {
-                    model.runner.clear()
+                    runner.clear()
                     model.lastDiagnosis = nil
                 }
                 .buttonStyle(RetroButtonStyle())
-                .disabled(model.runner.isRunning)
+                .disabled(runner.isRunning)
             }
             .padding(.horizontal, 10)
             .frame(height: 38)
             .background(RetroPalette.chrome)
 
-            if let progress = model.runner.progress {
+            if let progress = runner.progress {
                 GeometryReader { geometry in
                     ZStack(alignment: .leading) {
                         Rectangle().fill(RetroPalette.field)
@@ -324,14 +325,14 @@ private struct ActivityConsole: View {
                 Rectangle().fill(RetroPalette.midEdge).frame(height: 1)
             }
 
-            LogScroller(entries: model.runner.entries)
+            LogScroller(entries: runner.entries)
         }
         .background(Color(red: 0.10, green: 0.11, blue: 0.11))
     }
 
     private var lightColor: Color {
-        if model.runner.isRunning { return RetroPalette.cyan }
-        if let code = model.runner.lastExitCode, code != 0 { return RetroPalette.red }
+        if runner.isRunning { return RetroPalette.cyan }
+        if let code = runner.lastExitCode, code != 0 { return RetroPalette.red }
         return RetroPalette.green
     }
 }
@@ -358,7 +359,7 @@ private struct LogScroller: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(10)
             }
-            .onChange(of: entries.count) {
+            .onChange(of: entries.last?.id) {
                 if let last = entries.last { proxy.scrollTo(last.id, anchor: .bottom) }
             }
         }

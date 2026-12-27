@@ -135,7 +135,7 @@ enum SelfCheck {
                 forwardedRunnerChange = true
             }
             model.runner.clear()
-            check(forwardedRunnerChange, "Runner changes refresh the MediaDock UI", into: &failures)
+            check(!forwardedRunnerChange, "Idle console clear does not invalidate unrelated MediaDock panes", into: &failures)
             withExtendedLifetime(observation) {}
         }
 
