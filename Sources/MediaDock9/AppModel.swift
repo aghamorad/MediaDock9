@@ -5,7 +5,14 @@ import UniformTypeIdentifiers
 
 @MainActor
 final class AppModel: ObservableObject {
-    @Published var section: AppSection = .download
+    @Published private var selectedSection: AppSection = .download
+    var section: AppSection {
+        get { selectedSection }
+        set {
+            guard newValue != selectedSection else { return }
+            selectedSection = newValue
+        }
+    }
     @Published var urlText = ""
     @Published var sourceChoice: SourceChoice {
         didSet { defaults.set(sourceChoice.rawValue, forKey: Keys.sourceChoice) }
