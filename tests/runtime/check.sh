@@ -11,3 +11,8 @@ trap 'rm -rf "$d"' EXIT
 "$d/model"
 /usr/bin/swiftc -swift-version 5 Sources/MediaDock9/{CommandRuntime,MediaDockDiagnostics,Models,GamdlTempDirectory,DownloadDirectory}.swift tests/runtime/TimeoutChecks.swift -o "$d/timeout"
 "$d/timeout"
+# The console publication gate uses only a benign generated text process.
+# Compile optimized code so timings are useful diagnostics; pass/fail depends
+# on exact history, privacy and bounded publications, not a fragile time limit.
+/usr/bin/swiftc -swift-version 5 -O -warnings-as-errors Sources/MediaDock9/{CommandRuntime,MediaDockDiagnostics,Models,GamdlTempDirectory,DownloadDirectory}.swift tests/runtime/ConsolePublication.swift -o "$d/console"
+"$d/console"
