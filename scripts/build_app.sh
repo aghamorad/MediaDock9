@@ -59,6 +59,7 @@ fi
 STAGED_APP="$STAGE_DIR/MediaDock 9.app"
 mkdir -p "$STAGED_APP/Contents/MacOS" "$STAGED_APP/Contents/Resources"
 cp "$PRODUCT" "$STAGED_APP/Contents/MacOS/MediaDock9"
+strip -x "$STAGED_APP/Contents/MacOS/MediaDock9"
 cp "$PROJECT_DIR/Info.plist" "$STAGED_APP/Contents/Info.plist"
 cp "$PROJECT_DIR/Resources/AppIcon-1024.png" "$STAGED_APP/Contents/Resources/AppIcon-1024.png"
 cp "$PROJECT_DIR/Resources/benign-monster-octopus.png" "$STAGED_APP/Contents/Resources/benign-monster-octopus.png"
