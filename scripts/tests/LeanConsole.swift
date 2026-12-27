@@ -67,11 +67,12 @@ private final class WeakView { weak var value: NSView?; init(_ v:NSView?) {value
             await pause(25)
             let before=distance(scroll)
             let last=LogEntry(date:Date(timeIntervalSince1970:1),text:"Synthetic new tail \(cycle)",kind:.success)
-            runner.qaSet(Array(rows.dropFirst())+[last],nil)
+            let expected = Array(rows.dropFirst()) + [last]
+            runner.qaSet(expected,nil)
             host!.layoutSubtreeIfNeeded();await pause(190)
             let dist=distance(scroll)
             check(before>100 && dist<15,"fixed-size rolling history follows the new tail in the real scroll view (away \(Int(before)), final \(Int(dist)))")
-            check(runner.entries.count==5000 && runner.entries.first?.id==rows[1].id && runner.entries.last?.id==last.id,"retains all 5,000 rows and actual order")
+            check(runner.entries.count==5000 && runner.entries.map(\.id)==expected.map(\.id) && runner.entries.map(\.text)==expected.map(\.text),"retains all 5,000 rows and actual order")
             check(rootEvents==r0,"console-only updates do not wake unrelated shell observers")
             let begin=cpu(), wall=ProcessInfo.processInfo.systemUptime, eventStart=rootEvents
             for i in 0..<64 { runner.qaDetail("Fixture status \(i)"); host!.layoutSubtreeIfNeeded() }
